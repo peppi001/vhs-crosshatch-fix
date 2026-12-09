@@ -414,3 +414,71 @@ mod queued_writer_tests{
     }
 }
 
+
+#[cfg(test)]
+mod streaming_tests{
+    use super::*;
+    fn exercise(system:System){
+        let dir=tempfile::tempdir().unwrap();
+        let input=dir.path().join("input.tbc");
+        let chroma=companion(&input);
+        let meta=append(&input,".json");
+        let g=match system{
+            System::PAL=>Geometry{system,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107},
+            System::NTSC=>Geometry{system,width:910,height:263,sample_rate:14318181.81818182,x0:134,x1:894},
+        };
+        let count=7usize;
+        let mut y_bytes=Vec::new();
+        let mut c_bytes=Vec::new();
+        let mut metadata=Vec::new();
+        for i in 0..count{
+            for x in 0..g.samples(){
+                let y=(28000+(x*71+i*123)%5000) as u16;
+                let c=[43767u16,32767,21767,32767][(x%g.width+i)%4];
+                y_bytes.extend_from_slice(&y.to_le_bytes());
+                c_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            metadata.push(serde_json::json!({"isFirstField":i%2==0,"isDuplicateField":i==3,
+                "dropOuts":{"fieldLine":if i==4{vec![120]}else{Vec::<usize>::new()}}}));
+        }
+        let json=serde_json::to_vec(&serde_json::json!({"videoParameters":{
+            "system":format!("{:?}",system),"fieldWidth":g.width,"fieldHeight":g.height,
+            "sampleRate":g.sample_rate,"activeVideoStart":g.x0,"activeVideoEnd":g.x1,
+            "numberOfSequentialFields":count},"fields":metadata})).unwrap();
+        fs::write(&input,&y_bytes).unwrap();
+        fs::write(&chroma,&c_bytes).unwrap();
+        fs::write(&meta,&json).unwrap();
+        let stop=AtomicBool::new(false);
+        let mut reference=None;
+        for workers in [1,3]{
+            let out=dir.path().join(format!("out-{workers}.tbc"));
+            let job=production_job(input.clone(),Some(out.clone())).unwrap();
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            let mut seen=0usize;
+            let result=pool.install(||run(&job,&stop,|p|{
+                if let Progress::Fields{done,..}=p{seen+=1;assert_eq!(done,seen);}
+            })).unwrap();
+            assert_eq!(seen,count);
+            assert_eq!(result,out);
+            assert_eq!(fs::read(companion(&out)).unwrap(),c_bytes);
+            assert_eq!(fs::read(append(&out,".json")).unwrap(),json);
+            let actual=fs::read(&out).unwrap();
+            assert_eq!(actual.len(),y_bytes.len());
+            if let Some(expected)=&reference{assert_eq!(&actual,expected);}
+            else{reference=Some(actual);}
+            assert!(run(&job,&stop,|_|{}).is_err(),"must not overwrite existing output");
+        }
+        assert_eq!(fs::read(&input).unwrap(),y_bytes);
+        let cancelled_output=dir.path().join("cancelled.tbc");
+        let job=production_job(input.clone(),Some(cancelled_output.clone())).unwrap();
+        stop.store(true,Ordering::Relaxed);
+        assert!(run(&job,&stop,|_|{}).is_err());
+        assert!(!cancelled_output.exists());
+        assert!(!companion(&cancelled_output).exists());
+        assert!(!append(&cancelled_output,".json").exists());
+    }
+    #[test]
+    fn pal_streaming_order_and_companions(){exercise(System::PAL);}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC);}
+}
