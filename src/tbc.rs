@@ -14,7 +14,7 @@ struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
 pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options,pub parallel_fields:usize,pub sync_io:bool}
 #[derive(Clone,Debug)]
-pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
+pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
 fn sibling(p:&Path,s:&str)->PathBuf{
     let mut name=p.file_stem().unwrap_or_default().to_os_string();name.push(s);p.with_file_name(name)
@@ -502,7 +502,33 @@ fn compare_engines(job:&Job,stop:&AtomicBool,count:usize,reference:Options,candi
     }
     Ok(total)
 }
-pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
+// The writer owns its buffer and receives fields in chronological order.
+// No additional DSP pool is created. The channel bounds memory usage.
+fn write_luma_queue<W:Write>(writer:W,rx:mpsc::Receiver<Vec<u16>>,stop:&AtomicBool)->Result<(usize,f64)>{
+    let mut writer=BufWriter::with_capacity(8*1024*1024,writer);
+    let mut bytes=Vec::new();
+    let mut count=0usize;
+    let mut seconds=0.0;
+    for field in rx{
+        cancelled(stop)?;
+        let began=Instant::now();
+        bytes.clear();
+        bytes.reserve(field.len()*2);
+        for v in field{bytes.extend_from_slice(&v.to_le_bytes());}
+        writer.write_all(&bytes).context("Write queued luma field")?;
+        seconds+=began.elapsed().as_secs_f64();
+        count+=1;
+    }
+    cancelled(stop)?;
+    let began=Instant::now();
+    writer.flush().context("Flush queued luma output")?;
+    seconds+=began.elapsed().as_secs_f64();
+    Ok((count,seconds))
+}
+pub fn run(job:&Job,stop:&AtomicBool,progress:impl FnMut(Progress))->Result<PathBuf>{
+    run_with_output_queue(job,stop,false,progress)
+}
+pub fn run_with_output_queue(job:&Job,stop:&AtomicBool,async_write:bool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
     cancelled(stop)?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
@@ -525,22 +551,51 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     progress(Progress::Started{geometry:geometry.clone(),fields:total});
     let started=Instant::now();
     let mut timing=IoTiming::default();
-    let mut write_seconds=0.0;
-    {
+    let write_seconds;
+    let mut queue_wait_seconds=0.0;
+    let mut drain_seconds=0.0;
+    if async_write{
+        // At most 24 queued raw output fields plus the writer's buffer.
+        // On consumer failure dropping the sender closes the channel;
+        // on writer failure dropping the receiver unblocks the producer.
+        write_seconds=std::thread::scope(|scope|->Result<f64>{
+            let (tx,rx)=mpsc::sync_channel::<Vec<u16>>(24);
+            let file=y_stage.as_file_mut();
+            let handle=scope.spawn(move||write_luma_queue(file,rx,stop));
+            let result=process_range(&engine,job,&chroma,&fields,0,total,0,stop,&mut timing,|i,corrected|{
+                let began=Instant::now();
+                let sent=tx.send(corrected);
+                queue_wait_seconds+=began.elapsed().as_secs_f64();
+                sent.context("Luma writer stopped")?;
+                progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
+                Ok(())
+            });
+            drop(tx);
+            let began=Instant::now();
+            let written=handle.join().map_err(|_|anyhow::anyhow!("Luma writer panicked"))?;
+            drain_seconds=began.elapsed().as_secs_f64();
+            let (count,seconds)=written?;
+            result?;
+            ensure!(count==total,"Luma writer field count mismatch");
+            Ok(seconds)
+        })?;
+    }else{
+        let mut write_time=0.0;
         let mut writer=BufWriter::with_capacity(2*n,y_stage.as_file_mut());
         process_range(&engine,job,&chroma,&fields,0,total,0,stop,&mut timing,|i,corrected|{
             let began=Instant::now();
             let mut bytes=Vec::with_capacity(2*n);for v in corrected{bytes.extend_from_slice(&v.to_le_bytes());}
             writer.write_all(&bytes)?;
-            write_seconds+=began.elapsed().as_secs_f64();
+            write_time+=began.elapsed().as_secs_f64();
             progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
             Ok(())
         })?;
         let began=Instant::now();
         writer.flush()?;
-        write_seconds+=began.elapsed().as_secs_f64();
+        write_time+=began.elapsed().as_secs_f64();
+        write_seconds=write_time;
     }
-    progress(Progress::LumaProfile{seconds:started.elapsed().as_secs_f64(),write_seconds,timing});
+    progress(Progress::LumaProfile{seconds:started.elapsed().as_secs_f64(),write_seconds,queue_wait_seconds,drain_seconds,timing});
     cancelled(stop)?;
     let mut src=BufReader::new(File::open(&chroma)?);let mut buf=vec![0u8;8*1024*1024];let mut done=0u64;
     progress(Progress::Chroma{done,total:expected});
@@ -675,5 +730,39 @@ mod tests {
             let result=pool.install(||process_range(&engine,&job,&chroma,&meta,0,count,0,&stop,&mut IoTiming::default(),|_,_|anyhow::bail!("consumer error")));
             assert_eq!(result.unwrap_err().to_string(),"consumer error");
         }
+    }
+}
+
+#[cfg(test)]
+mod queued_writer_tests{
+    use super::*;
+    #[test]
+    fn queued_writer_preserves_order_and_little_endian_bytes(){
+        let stop=AtomicBool::new(false);
+        let mut bytes=Vec::new();
+        let fields=vec![vec![0u16,1,256,65535],vec![12345,54321,0,1]];
+        let expected:Vec<u8>=fields.iter().flatten().flat_map(|v|v.to_le_bytes()).collect();
+        let (tx,rx)=mpsc::sync_channel(2);
+        for field in fields{tx.send(field).unwrap();}
+        drop(tx);
+        let (count,_)=write_luma_queue(&mut bytes,rx,&stop).unwrap();
+        assert_eq!(count,2);
+        assert_eq!(bytes,expected);
+    }
+    #[test]
+    fn queued_writer_reports_flush_failure_and_cancel(){
+        struct Broken;
+        impl Write for Broken{
+            fn write(&mut self,_:&[u8])->std::io::Result<usize>{Err(std::io::Error::other("test write error"))}
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let stop=AtomicBool::new(false);
+        let (tx,rx)=mpsc::sync_channel(1);
+        tx.send(vec![1u16,2]).unwrap();drop(tx);
+        assert!(write_luma_queue(Broken,rx,&stop).is_err());
+        let (tx,rx)=mpsc::sync_channel(1);
+        tx.send(vec![1u16,2]).unwrap();drop(tx);
+        stop.store(true,Ordering::Relaxed);
+        assert!(write_luma_queue(Vec::<u8>::new(),rx,&stop).is_err());
     }
 }

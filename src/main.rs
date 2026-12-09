@@ -24,6 +24,8 @@ struct Cli{
     #[arg(long,default_value_t=0)] parallel_fields:usize,
     /// Disable NTSC batch prefetch for an I/O comparison.
     #[arg(long)] sync_io:bool,
+    /// Overlap luma output with filtering using a bounded writer queue.
+    #[arg(long,conflicts_with_all=["sync_io","benchmark_fields","verify_pal_fields","compare_pal_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","verify_fused_fields"])] async_write:bool,
     /// Use the original R4 numerical path instead of automatic optimization.
     #[arg(long,conflicts_with_all=["fft_gaussian","fast_norm","fused_rows","symmetric_fir"])] reference_dsp:bool,
     /// Row-local modulation (PAL experimental) and R4 vertical projection.
@@ -92,7 +94,7 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp||a.verify_pal_fields.is_some()||a.pal_pair_cache||a.pal_fused_v4||a.pal_fused_pairs||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.pal_simd_sos||a.pal_packed_highpass||a.pal_sparse_phase||a.pal_pipeline||a.pal_fused_analysis||a.pal_shared_analysis||a.pal_shared_chroma||a.compare_pal_fields.is_some(){bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp||a.verify_pal_fields.is_some()||a.pal_pair_cache||a.pal_fused_v4||a.pal_fused_pairs||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.pal_simd_sos||a.pal_packed_highpass||a.pal_sparse_phase||a.pal_pipeline||a.pal_fused_analysis||a.pal_shared_analysis||a.pal_shared_chroma||a.compare_pal_fields.is_some()||a.async_write{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
@@ -187,7 +189,8 @@ fn run()->Result<()> {
     }
     let mut last=Instant::now();
     let mut last_done=0usize;
-    tbc::run(&job,&stop,|p|match p{
+    eprintln!("Luma output: {}",if a.async_write{"asynchronous (24-field queue, 8 MiB buffer)"}else{"synchronous"});
+    tbc::run_with_output_queue(&job,&stop,a.async_write,|p|match p{
         Progress::Started{geometry,fields}=>eprintln!("Profile: {:?} | {}x{} | {} fields | Backend: CPU (Rust)",geometry.system,geometry.width,geometry.height,fields),
         Progress::Fields{done,total,fields_per_second}=>{if done==1||done==total||last.elapsed()>=Duration::from_secs(5){
             let interval=last.elapsed().as_secs_f64().max(0.001);
@@ -195,8 +198,11 @@ fn run()->Result<()> {
             eprintln!("Fields {done}/{total} ({:.2}%) | Now {:.2} fields/s | Avg {:.2} fields/s | ETA {:.0} s",100.0*done as f64/total as f64,now,fields_per_second,(total-done) as f64/fields_per_second);
             last=Instant::now();last_done=done;
         }},
-        Progress::LumaProfile{seconds,write_seconds,timing}=>{
+        Progress::LumaProfile{seconds,write_seconds,queue_wait_seconds,drain_seconds,timing}=>{
             eprintln!("Luma processing: {:.3} s | Encode + buffered write/flush: {:.3} s | Read + unpack (batched): {:.3} s",seconds,write_seconds,timing.read_seconds);
+            if a.async_write{
+                eprintln!("Output queue send wait: {:.3} s | Final drain: {:.3} s | Writer time overlaps processing",queue_wait_seconds,drain_seconds);
+            }
             if timing.fields>0&&timing.pal_stage_seconds.iter().any(|&v|v>0.0){
                 eprintln!("PAL full-run stage times (summed elapsed, not wall time):");
                 for (name,value) in ["V2 notch","V3 harmonic","V4 phase/IIR","V5 preparation","V5 temporal finish"].iter().zip(timing.pal_stage_seconds){
