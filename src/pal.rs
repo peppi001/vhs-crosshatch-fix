@@ -316,7 +316,7 @@ fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
     });
     out
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool,shared:Option<&mut Option<(Vec<f64>,Vec<f64>)>>)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R);
     let e=if sparse{
@@ -336,6 +336,10 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bo
     let gate:Vec<_>=if fused_analysis{weights_rows(&chrom,&amp,m,g,3500.0,8500.0,850.0,2300.0)}else{
         (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect()
     };
+    // Experimental shared analysis: the V5 confidence uses the existing
+    // V4 band-limited measurements instead of repeating raw-input
+    // high-pass and envelope analysis. V4 itself is unchanged.
+    if let Some(slot)=shared{*slot=Some((chrom,amp));}
     if fused_analysis&&gate.iter().all(|&v|v==0.0){return v.to_vec()}
     let mut corr=vec![0.0;s.len()];
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
@@ -457,7 +461,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch,fast);
@@ -467,13 +471,15 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis);
+    let mut shared=None;
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis,if shared_analysis{Some(&mut shared)}else{None});
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
     if !temporal{return Prepared{z,temporal:None,stage_seconds}}
     let began=Instant::now();
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
+    let (ch,amp)=if let Some((ch,amp))=shared{(ch,amp)}else{
     let ch=if fused_v5{
         let (e,_)=hp_envelope_rows(c,s,(0.25,6.0),None,packed_hp,None);
         blur(&magnitudes(&e,fast),s,1.2,5.0,R)
@@ -490,6 +496,8 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     }else{
         let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
         blur(&magnitudes(&q,fast),s,1.4,6.0,R)
+    };
+    (ch,amp)
     };
     let weight:Vec<f64>=if fused_analysis{weights_rows(&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0)}else{
         (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect()
@@ -745,8 +753,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -832,5 +840,32 @@ mod fused_analysis_tests{
             ((ch[r*s.w+h]-ch[r*s.w+l])/(h-l) as f64).abs()+0.55*((ch[b*s.w+x]-ch[t*s.w+x])/(b-t) as f64).abs()
         }).collect();
         assert_eq!(expected,gradient_rows(&ch,s));
+    }
+}
+
+#[cfg(test)]
+mod shared_analysis_tests{
+    use super::*;
+    #[test]
+    fn shared_analysis_preserves_v4_and_temporal_geometry(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+1800.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
+        let mut m=FieldMeta::default();
+        m.dropouts.field_line.push(120);
+        with_fft_gaussian(true,||{
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true);
+            assert_eq!(a.z,b.z);
+            let t=a.temporal.as_ref().unwrap();let u=b.temporal.as_ref().unwrap();
+            assert_eq!(t.lo,u.lo);assert_eq!(t.valid,u.valid);assert_eq!(t.es,u.es);
+            assert!(u.ch.iter().all(|v|v.is_finite()));
+            assert!(u.g.iter().all(|&v|v.is_finite()&&(0.0..=1.0).contains(&v)));
+            for i in 0..s.len(){if gate(&g,&m,i)==0.0{assert_eq!(u.g[i],0.0);}}
+            let out=finish(&b,&[(&a,2)],&g);
+            assert_eq!(out.len(),s.len());
+            for i in 0..s.len(){if u.g[i]==0.0{assert_eq!(out[i],b.z[i]);}}
+        });
     }
 }

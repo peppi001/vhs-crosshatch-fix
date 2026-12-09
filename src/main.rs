@@ -64,6 +64,10 @@ struct Cli{
     #[arg(long,conflicts_with="sync_io")] pal_pipeline:bool,
     /// Fuse PAL line-mode phase/magnitude and row-local confidence analysis.
     #[arg(long)] pal_fused_analysis:bool,
+    /// Experimental reuse of V4 band-limited confidence in V5; not bit-exact.
+    #[arg(long,conflicts_with="pal_sparse_phase")] pal_shared_analysis:bool,
+    /// Report PAL algorithm differences without requiring bit-identical output.
+    #[arg(long,requires="pal_shared_analysis",conflicts_with_all=["verify_pal_fields","benchmark_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","verify_fused_fields","ntsc_r3"],value_parser=clap::value_parser!(u64).range(1..))] compare_pal_fields:Option<u64>,
     /// Compare selected PAL optimizations with direct FIR V5 over N fields.
     #[arg(long,conflicts_with_all=["benchmark_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","verify_fused_fields","ntsc_r3"],value_parser=clap::value_parser!(u64).range(1..))] verify_pal_fields:Option<u64>,
     /// Compare direct and FFT NTSC outputs over N fields, without writing files.
@@ -83,23 +87,25 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp||a.verify_pal_fields.is_some()||a.pal_pair_cache||a.pal_fused_v4||a.pal_fused_pairs||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.pal_simd_sos||a.pal_packed_highpass||a.pal_sparse_phase||a.pal_pipeline||a.pal_fused_analysis{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp||a.verify_pal_fields.is_some()||a.pal_pair_cache||a.pal_fused_v4||a.pal_fused_pairs||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.pal_simd_sos||a.pal_packed_highpass||a.pal_sparse_phase||a.pal_pipeline||a.pal_fused_analysis||a.pal_shared_analysis||a.compare_pal_fields.is_some(){bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
     let _=a.backend;
-    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm,symmetric_fir:a.symmetric_fir,ntsc_r3:a.ntsc_r3,fused_rows:a.fused_rows,pal_pair_cache:a.pal_pair_cache,pal_fused_v4:a.pal_fused_v4,pal_fused_pairs:a.pal_fused_pairs,pal_half_notch:a.pal_half_notch,pal_fused_v3:a.pal_fused_v3,pal_fused_v5:a.pal_fused_v5,pal_simd_sos:a.pal_simd_sos,pal_packed_highpass:a.pal_packed_highpass,pal_sparse_phase:a.pal_sparse_phase,pal_pipeline:a.pal_pipeline,pal_fused_analysis:a.pal_fused_analysis,auto_r4:!a.reference_dsp&&!a.ntsc_r3&&!a.fft_gaussian&&!a.fast_norm&&!a.fused_rows&&!a.symmetric_fir}};
+    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm,symmetric_fir:a.symmetric_fir,ntsc_r3:a.ntsc_r3,fused_rows:a.fused_rows,pal_pair_cache:a.pal_pair_cache,pal_fused_v4:a.pal_fused_v4,pal_fused_pairs:a.pal_fused_pairs,pal_half_notch:a.pal_half_notch,pal_fused_v3:a.pal_fused_v3,pal_fused_v5:a.pal_fused_v5,pal_simd_sos:a.pal_simd_sos,pal_packed_highpass:a.pal_packed_highpass,pal_sparse_phase:a.pal_sparse_phase,pal_pipeline:a.pal_pipeline,pal_fused_analysis:a.pal_fused_analysis,pal_shared_analysis:a.pal_shared_analysis,auto_r4:!a.reference_dsp&&!a.ntsc_r3&&!a.fft_gaussian&&!a.fast_norm&&!a.fused_rows&&!a.symmetric_fir}};
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
-    if let Some(n)=a.verify_pal_fields {
-        anyhow::ensure!(a.fft_gaussian||a.fused_rows||a.pal_pair_cache||a.pal_fused_v4||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.fast_norm||a.pal_pipeline||a.pal_fused_analysis,"Select at least one PAL optimization for comparison");
+    if let Some(n)=a.verify_pal_fields.or(a.compare_pal_fields) {
+        anyhow::ensure!(a.fft_gaussian||a.fused_rows||a.pal_pair_cache||a.pal_fused_v4||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.fast_norm||a.pal_pipeline||a.pal_fused_analysis||a.pal_shared_analysis,"Select at least one PAL optimization for comparison");
         let v=tbc::verify_pal(&job,&stop,usize::try_from(n)?)?;
         println!("PAL comparison: {} fields | {} samples",v.fields,v.samples);
-        println!("Reference: direct FIR | Candidate: FFT={} Fused rows={} Pair cache={} Fused V4={} Fused pairs={} Half notch={} Fused V3={} Fused V5={} SIMD SOS={} Fast norm={} Packed highpass={} Sparse phase={} Pipeline={} Fused analysis={}",a.fft_gaussian,a.fused_rows,a.pal_pair_cache,a.pal_fused_v4,a.pal_fused_pairs,a.pal_half_notch,a.pal_fused_v3,a.pal_fused_v5,a.pal_simd_sos,a.fast_norm,a.pal_packed_highpass,a.pal_sparse_phase,a.pal_pipeline,a.pal_fused_analysis);
+        println!("Reference: direct FIR | Candidate: FFT={} Fused rows={} Pair cache={} Fused V4={} Fused pairs={} Half notch={} Fused V3={} Fused V5={} SIMD SOS={} Fast norm={} Packed highpass={} Sparse phase={} Pipeline={} Fused analysis={} Shared analysis={}",a.fft_gaussian,a.fused_rows,a.pal_pair_cache,a.pal_fused_v4,a.pal_fused_pairs,a.pal_half_notch,a.pal_fused_v3,a.pal_fused_v5,a.pal_simd_sos,a.fast_norm,a.pal_packed_highpass,a.pal_sparse_phase,a.pal_pipeline,a.pal_fused_analysis,a.pal_shared_analysis);
         println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
             100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
-        anyhow::ensure!(v.changed==0,"PAL output differs from reference");
+        if a.compare_pal_fields.is_some(){
+            println!("Experimental algorithm comparison only; differences are not a quality pass. Inspect real output visually.");
+        }else{anyhow::ensure!(v.changed==0,"PAL output differs from reference");}
         return Ok(());
     }
     if let Some(n)=a.verify_fused_fields {
@@ -141,7 +147,7 @@ fn run()->Result<()> {
         if b.system==vhs_crosshatch_fix::System::NTSC{println!("NTSC algorithm: {}",if a.ntsc_r3{"R3 (two-pass reference)"}else{"R4 (single-pass)"});}
         println!("Gaussian engine: {}",if b.options.fft_gaussian {"FFT (long horizontal FIR)"} else {"direct FIR"});
         println!("Fused rows: {}",if b.options.fused_rows{"on"}else{"off"});
-        if b.system==vhs_crosshatch_fix::System::PAL{println!("PAL pair cache: {}",if b.options.pal_pair_cache{"on"}else{"off"});println!("PAL fused V4: {}",if b.options.pal_fused_v4{"on"}else{"off"});println!("PAL fused pairs: {}",if b.options.pal_fused_pairs{"on"}else{"off"});println!("PAL half notch: {}",if b.options.pal_half_notch{"on"}else{"off"});println!("PAL fused V3: {}",if b.options.pal_fused_v3{"on"}else{"off"});println!("PAL fused V5: {}",if b.options.pal_fused_v5{"on"}else{"off"});println!("PAL SIMD SOS: {}",if b.options.pal_simd_sos{"requested (AVX when available)"}else{"off"});println!("PAL packed highpass: {}",if b.options.pal_packed_highpass{"on"}else{"off"});println!("PAL sparse phase: {}",if b.options.pal_sparse_phase{"on"}else{"off"});println!("PAL pipeline: {}",if b.options.pal_pipeline{"overlapped"}else{"batched"});println!("PAL fused analysis: {}",if b.options.pal_fused_analysis{"on"}else{"off"});}
+        if b.system==vhs_crosshatch_fix::System::PAL{println!("PAL pair cache: {}",if b.options.pal_pair_cache{"on"}else{"off"});println!("PAL fused V4: {}",if b.options.pal_fused_v4{"on"}else{"off"});println!("PAL fused pairs: {}",if b.options.pal_fused_pairs{"on"}else{"off"});println!("PAL half notch: {}",if b.options.pal_half_notch{"on"}else{"off"});println!("PAL fused V3: {}",if b.options.pal_fused_v3{"on"}else{"off"});println!("PAL fused V5: {}",if b.options.pal_fused_v5{"on"}else{"off"});println!("PAL SIMD SOS: {}",if b.options.pal_simd_sos{"requested (AVX when available)"}else{"off"});println!("PAL packed highpass: {}",if b.options.pal_packed_highpass{"on"}else{"off"});println!("PAL sparse phase: {}",if b.options.pal_sparse_phase{"on"}else{"off"});println!("PAL pipeline: {}",if b.options.pal_pipeline{"overlapped"}else{"batched"});println!("PAL fused analysis: {}",if b.options.pal_fused_analysis{"on"}else{"off"});println!("PAL shared analysis: {}",if b.options.pal_shared_analysis{"experimental"}else{"off"});}
         println!("Symmetric FIR: {}",if b.options.symmetric_fir{"requested (AVX/FMA when available)"}else{"off"});
         println!("Complex magnitude: {}",if b.options.fast_norm{"sqrt(re*re+im*im)"}else{"standard hypot"});
         println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);
