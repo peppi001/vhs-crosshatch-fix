@@ -32,6 +32,52 @@ fn load(path:&Path)->Result<(Geometry,Vec<FieldMeta>)>{
     Ok((g,m.fields))
 }
 pub fn inspect(input:&Path)->Result<(Geometry,usize)>{let (g,m)=load(&append(input,".json"))?;Ok((g,m.len()))}
+/// Fixed application profiles. Development/reference options are not exposed
+/// by the executable. Keep the numerical paths identical to alpha.40.
+fn production_options(system:System,parallel:bool)->Options{
+    match system{
+        System::PAL=>Options{
+            pal_v6:true,
+            pal_v6_packed_analysis:true,
+            pal_v6_shared_temporal:true,
+            pal_v6_shared_spatial:true,
+            pal_v6_combined_temporal:true,
+            pal_v6_sparse_analysis:true,
+            pal_pair_cache:parallel,
+            pal_fused_pairs:parallel,
+            pal_prefetch:parallel,
+            ..Options::default()
+        },
+        System::NTSC=>Options{auto_r4:true,..Options::default()},
+    }
+}
+/// Detect PAL or NTSC from the input JSON and construct the fixed application job.
+pub fn production_job(input:PathBuf,output:Option<PathBuf>)->Result<Job>{
+    let (geometry,_)=inspect(&input)?;
+    let parallel=rayon::current_num_threads()>1;
+    let parallel_fields=match geometry.system{System::PAL=>12,System::NTSC=>0};
+    Ok(Job{input,output,chroma:None,metadata:None,options:production_options(geometry.system,parallel),
+        parallel_fields,sync_io:false})
+}
+#[cfg(test)]
+mod production_profile_tests{
+    use super::*;
+    #[test]
+    fn fixed_pal_profile(){
+        let o=production_options(System::PAL,true).resolved(System::PAL);
+        assert!(o.pal_v6&&o.pal_v6_packed_analysis&&o.pal_v6_shared_temporal&&o.pal_v6_shared_spatial&&o.pal_v6_combined_temporal&&o.pal_v6_sparse_analysis);
+        assert!(o.pal_pair_cache&&o.pal_fused_pairs&&o.pal_prefetch&&o.fft_gaussian&&o.fast_norm&&o.fused_rows&&o.pal_packed_notch);
+        assert!(!o.pal_fused_v3&&!o.pal_fused_v4&&!o.pal_fused_v5&&!o.pal_pipeline&&!o.ntsc_r3);
+        let serial=production_options(System::PAL,false);
+        assert!(serial.pal_v6&&!serial.pal_pair_cache&&!serial.pal_fused_pairs&&!serial.pal_prefetch);
+    }
+    #[test]
+    fn fixed_ntsc_profile(){
+        let o=production_options(System::NTSC,true).resolved(System::NTSC);
+        assert!(!o.ntsc_r3&&!o.pal_v6&&o.fft_gaussian&&o.fast_norm&&o.fused_rows&&!o.symmetric_fir);
+        assert_eq!((o.ntsc_strength,o.ntsc_coherent,o.ntsc_residual),(1.0,0.0,1.0));
+    }
+}
 fn read_field(f:&mut BufReader<File>,i:usize,n:usize)->Result<Vec<u16>>{
     f.seek(SeekFrom::Start((i as u64)*(n as u64)*2))?;
     let mut b=vec![0u8;n*2];f.read_exact(&mut b).with_context(||format!("Read field {}",i+1))?;
