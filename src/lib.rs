@@ -37,8 +37,8 @@ pub struct FieldMeta {
     #[serde(default, rename="dropOuts")] pub dropouts:Dropouts,
 }
 #[derive(Clone, Copy, Debug)]
-pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool,pub fast_norm:bool,pub symmetric_fir:bool,pub ntsc_r3:bool,pub fused_rows:bool,pub auto_r4:bool}
-impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,ntsc_r3:false,fused_rows:false,auto_r4:false}}}
+pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool,pub fast_norm:bool,pub symmetric_fir:bool,pub ntsc_r3:bool,pub fused_rows:bool,pub auto_r4:bool,pub pal_pair_cache:bool}
+impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,ntsc_r3:false,fused_rows:false,auto_r4:false,pal_pair_cache:false}}}
 impl Options {
     /// Resolve application defaults only for NTSC R4. Library defaults
     /// retain the original numerical reference for embedding and tests.
@@ -65,7 +65,7 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 pub struct Corrector {geometry:Geometry,options:Options}
 pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
-    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;let options=options.resolved(geometry.system);options.validate()?;anyhow::ensure!(!(options.fast_norm||options.symmetric_fir)||geometry.system==System::NTSC,"Fast norm and symmetric FIR are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");Ok(Self{geometry,options})}
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;let options=options.resolved(geometry.system);options.validate()?;anyhow::ensure!(!(options.fast_norm||options.symmetric_fir)||geometry.system==System::NTSC,"Fast norm and symmetric FIR are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");anyhow::ensure!(!options.pal_pair_cache||(geometry.system==System::PAL&&options.pal_temporal),"PAL pair cache requires PAL V5");Ok(Self{geometry,options})}
     pub fn geometry(&self)->&Geometry{&self.geometry}
     pub fn options(&self)->Options{self.options}
     /// Prepare a field once. PAL temporal context may reuse this result.

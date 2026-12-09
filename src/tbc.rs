@@ -3,7 +3,7 @@ use crate::{Corrector,FieldMeta,Geometry,Options,Prepared,System};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 use rayon::prelude::*;
-use std::{collections::BTreeMap,fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::{atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::{atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -192,10 +192,12 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
     let halo=if temporal{4}else{0};
     let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),start.saturating_sub(halo))?;
     let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
+    let mut pairs:BTreeMap<(usize,usize),Vec<f64>>=BTreeMap::new();
     let mut i=start;
     while i<end{
         cancelled(stop)?;
         cache.retain(|&k,_|k>=i.saturating_sub(halo));
+        pairs.retain(|&(_,b),_|b>=i);
         let mut next=(i+parallel).min(end);
         if i<batch_boundary&&batch_boundary<next{next=batch_boundary;}
         let needed=next.saturating_add(halo).min(fields.len());
@@ -209,12 +211,44 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
             }).collect();
             for (k,p) in prepared.into_iter().enumerate(){cache.insert(first+k,p?);}
         }
+        if engine.options().pal_pair_cache{
+            let mut missing=BTreeSet::new();
+            for k in i..next{
+                for n in pal_neighbors(fields,k,temporal){
+                    let key=(k.min(n),k.max(n));
+                    if !pairs.contains_key(&key){missing.insert(key);}
+                }
+            }
+            // Compute each unordered pair exactly once. Keep only the
+            // pairs that may still be needed by a future output field.
+            let results:Vec<Result<((usize,usize),Vec<f64>,f64)>>=missing.into_iter().collect::<Vec<_>>().into_par_iter().map(|(a,b)|{
+                cancelled(stop)?;
+                let (Prepared::Pal(p),Prepared::Pal(n))=(&cache[&a],&cache[&b]) else{unreachable!()};
+                let began=Instant::now();
+                let w=crate::dsp::field_worker(||crate::pal::pair_similarity(p,n,b-a,engine.geometry()));
+                Ok(((a,b),w,began.elapsed().as_secs_f64()))
+            }).collect();
+            for result in results{
+                let (key,w,seconds)=result?;
+                if i>=batch_boundary{timing.pal_stage_seconds[4]+=seconds;}
+                pairs.insert(key,w);
+            }
+        }
         let outputs:Vec<Result<(Vec<u16>,f64)>>=(i..next).into_par_iter().map(|k|{
             cancelled(stop)?;
             let indices=pal_neighbors(fields,k,temporal);
             let neighbors:Vec<_>=indices.iter().map(|&n|(&cache[&n],k.abs_diff(n))).collect();
             let began=Instant::now();
-            let out=crate::dsp::field_worker(||engine.finish(&cache[&k],&neighbors));
+            let out=crate::dsp::field_worker(||{
+                if engine.options().pal_pair_cache{
+                    let Prepared::Pal(p)=&cache[&k] else{unreachable!()};
+                    let cached:Vec<_>=indices.iter().map(|&n|{
+                        let Prepared::Pal(p)=&cache[&n] else{unreachable!()};
+                        (p,k.abs_diff(n),pairs[&(k.min(n),k.max(n))].as_slice())
+                    }).collect();
+                    crate::pal::finish_cached(p,&cached,engine.geometry())
+                }else{engine.finish(&cache[&k],&neighbors)}
+            });
             Ok((out,began.elapsed().as_secs_f64()))
         }).collect();
         for (k,out) in outputs.into_iter().enumerate(){
@@ -231,6 +265,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     let geometry=engine.geometry();
     let n=geometry.samples();
     let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
+    ensure!(!engine.options().pal_pair_cache||parallel>1,"PAL pair cache requires at least two concurrent fields");
     if geometry.system==System::PAL&&parallel>1{
         return pal_range(engine,job,chroma,fields,start,end,batch_boundary,parallel,stop,timing,consume);
     }
@@ -329,7 +364,7 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,..selected})?;
+    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,..selected})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {
@@ -513,6 +548,15 @@ mod tests {
             assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
         })).unwrap();
         assert_eq!(seen,count);
+        let cached_options=Options{pal_pair_cache:true,..options};
+        let cached_engine=Corrector::new(engine.geometry().clone(),cached_options).unwrap();
+        let mut timing=IoTiming::default();
+        seen=0;
+        pool.install(||process_range(&cached_engine,&Job{parallel_fields:3,options:cached_options,..job.clone()},&chroma,&meta,0,count,4,&stop,&mut timing,|i,v|{
+            assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
+        })).unwrap();
+        assert_eq!(seen,count);
+        assert_eq!(timing.fields,count-4);
     }
     #[test]
     fn bounded_pipeline_preserves_order_and_warmup(){

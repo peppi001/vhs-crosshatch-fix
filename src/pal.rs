@@ -144,3 +144,50 @@ pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Ve
         u16_round(p.z[i] as f64-corr)
     }).collect()
 }
+
+// Symmetric part of the temporal motion weight, independent of the
+// direction-specific neighbor validity mask.
+pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<f64>{
+    let t=p.temporal.as_ref().expect("temporal field");
+    let n=n.temporal.as_ref().expect("temporal neighbor");
+    let s=g.shape();
+    let err=blur(&zip(&t.lo,&n.lo,|a,b|(a-b).abs()),s,1.0,5.0,R);
+    let cd=blur(&zip(&t.ch,&n.ch,|a,b|(a-b).abs()),s,1.0,5.0,R);
+    let scale=if d==2{1450.0}else{1150.0};
+    (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|
+        (-(err[i]/scale).powi(2)-(cd[i]/3000.0).powi(2)).exp()
+    ).collect()
+}
+// Use the symmetric similarity once per pair. Apply the neighbor mask and
+// distance in the original order, and accumulate in chronological order.
+// No directional weight image needs to be allocated.
+pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry)->Vec<u16>{
+    let Some(t)=&p.temporal else{return p.z.clone()};
+    let s=g.shape();
+    assert!(neighbors.len()<=4);
+    let neighbors:Vec<_>=neighbors.iter().map(|(p,d,w)|(
+        p.temporal.as_ref().expect("temporal neighbor"),
+        if *d==2{1.0}else{0.65},*w
+    )).collect();
+    let refs=[carrier(s.w,1.881/FS),carrier(s.w,3.135/FS)];
+    let mut out=p.z.clone();
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
+        for (x,v) in row.iter_mut().enumerate(){
+            let i=r*s.w+x;
+            let mut weights=[0.0;4];
+            let mut sum=0.8;
+            for (k,(n,d,w)) in neighbors.iter().enumerate(){
+                weights[k]=w[i]*n.valid[i]*d;
+                sum+=weights[k];
+            }
+            let mut corr=0.0;
+            for b in 0..2{
+                let e=t.es[b][i];let mut num=e*0.8;
+                for (k,(n,_,_)) in neighbors.iter().enumerate(){num+=n.es[b][i]*weights[k];}
+                corr+=[0.83,0.95][b]*t.g[i]*t.edge[i]*((e-num/sum)*refs[b][x].conj()).re;
+            }
+            *v=u16_round(*v as f64-corr);
+        }
+    });
+    out
+}
