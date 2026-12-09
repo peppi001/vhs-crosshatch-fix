@@ -675,7 +675,42 @@ fn v6_analysis(y:&[u16],c:&[u16],s:Shape,fast:bool,packed:bool)->(Vec<f64>,Vec<f
     let amp=if packed{analysis_blur_packed(&raw_amp,s,1.4,6.0)}else{blur(&raw_amp,s,1.4,6.0,R)};
     (ch,amp,unit)
 }
-pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool)->Prepared{
+// Keep the original paired real high-pass. The two following band
+// envelopes use one forward transform, with exact finite-kernel edge
+// treatment. Only columns reachable by a temporal gate are required.
+fn shared_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
+    let low=ComplexRowFilter::new(s.w,18.0,R);
+    let dual=DualEnvelopePlan::new(s.w,[(1.881/FS,9.0),(3.135/FS,8.0)]);
+    let mut a=vec![C::default();s.len()];let mut b=vec![C::default();s.len()];
+    let width=2*s.w;
+    a.par_chunks_mut(width).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(width)).zip(input.par_chunks(width)).enumerate()
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],vec![0.0;s.w],low.scratch(),dual.scratch()),
+            |(packed,filtered,hp,low_s,dual_s),(pair,((a,b),rows))|{
+                let r=pair*2;
+                if r>=bottom||r+rows.len()/s.w<=top{return}
+                let (first,second)=rows.split_at(s.w);
+                // The odd tail follows the same real Gaussian as the
+                // original implementation, rather than a different filter.
+                if second.is_empty(){
+                    low.apply_real(first,hp,low_s);
+                    for (v,&x) in hp.iter_mut().zip(first){*v=x-*v;}
+                    if r>=top&&r<bottom{dual.apply(hp,a,b,x0,x1,dual_s);}
+                    return
+                }
+                for ((z,&x),&y) in packed.iter_mut().zip(first).zip(second){*z=C::new(x,y);}
+                low.apply(packed,filtered,low_s);
+                if r>=top&&r<bottom{
+                    for ((v,&x),z) in hp.iter_mut().zip(first).zip(filtered.iter()){*v=x-z.re;}
+                    dual.apply(hp,&mut a[..s.w],&mut b[..s.w],x0,x1,dual_s);
+                }
+                if r+1>=top&&r+1<bottom{
+                    for ((v,&x),z) in hp.iter_mut().zip(second).zip(filtered.iter()){*v=x-z.im;}
+                    dual.apply(hp,&mut a[s.w..],&mut b[s.w..],x0,x1,dual_s);
+                }
+            });
+    (a,b)
+}
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
@@ -713,7 +748,7 @@ pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,pa
     // These are estimates of the remaining temporal harmonics on the
     // unquantized spatial signal. Keep all neighboring active rows.
     let needed:Vec<_>=(0..s.h).map(|r|r>=top&&r<bottom).collect();
-    let (a,b)=hp_envelope_rows(&spatial,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,Some(&needed));
+    let (a,b)=if shared_temporal{shared_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1)}else{hp_envelope_rows(&spatial,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,Some(&needed))};
     let temporal_seconds=began.elapsed().as_secs_f64();
     Prepared{z:y.to_vec(),float_z:Some(spatial),temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es:[a,b]}),
         stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,temporal_seconds]}
@@ -1193,7 +1228,7 @@ mod unified_v6_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let p=prepare_v6(&y,&c,&m,&g,true,false);
+            let p=prepare_v6(&y,&c,&m,&g,true,false,false);
             let z=p.float_z.as_ref().unwrap();
             assert!(z.iter().all(|v|v.is_finite()));
             let sim=pair_similarity(&p,&p,2,&g,true);
@@ -1226,6 +1261,32 @@ mod v6_packed_analysis_tests{
                 assert!(ch.iter().zip(&ch2).all(|(x,y)|(x-y).abs()<1e-7));
                 assert!(amp.iter().zip(&amp2).all(|(x,y)|(x-y).abs()<1e-7));
                 assert!(u.iter().zip(&u2).all(|(x,y)|(*x-*y).norm()<1e-8));
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_temporal_tests{
+    use super::*;
+    #[test]
+    fn shared_temporal_matches_original_bands_at_edges_and_odd_tail(){
+        for s in [Shape{h:9,w:1135},Shape{h:10,w:1135},Shape{h:5,w:127}]{
+            let input:Vec<f64>=(0..s.len()).map(|i|(i*7919%65536) as f64+0.25*(i as f64).sin()).collect();
+            with_fft_gaussian(true,||{
+                let (a,b)=hp_envelope_rows(&input,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,None);
+                let (c,d)=shared_temporal_envelopes(&input,s,0,s.h,0,s.w);
+                for (x,y) in a.iter().zip(&c).chain(b.iter().zip(&d)){
+                    assert!((*x-*y).norm()<1e-6,"Shared temporal envelope error: {:?}",*x-*y);
+                }
+                let (c,d)=shared_temporal_envelopes(&input,s,1,s.h-1,12,s.w-8);
+                for r in 1..s.h-1{
+                    for x in 12..s.w-8{
+                        let i=r*s.w+x;
+                        assert!((a[i]-c[i]).norm()<1e-6);
+                        assert!((b[i]-d[i]).norm()<1e-6);
+                    }
+                }
             });
         }
     }

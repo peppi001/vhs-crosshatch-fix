@@ -296,6 +296,77 @@ fn gaussian_fft<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,b:Boundary,weights:&[
 // A reusable horizontal complex Gaussian filter for row-local PAL V4.
 // The FIR/FFT selection, coefficients, padding and operation order match
 // gaussian() exactly. Scratch is private to each Rayon work item.
+// Two modulated Gaussian envelopes of the same real row. Share the
+// forward FFT of the unmodulated row. For interior samples,
+ // G*(x*c) = c*(x*(G*c_offset)); the reflected modulation at the
+ // boundaries is evaluated directly using the original carrier.
+pub(crate) struct DualEnvelopePlan{
+    width:usize,n:usize,forward:Arc<dyn Fft<f64>>,inverse:Arc<dyn Fft<f64>>,
+    kernels:[Vec<C>;2],weights:[Vec<f64>;2],carriers:[Vec<C>;2],scratch_len:usize,
+}
+pub(crate) struct DualEnvelopeScratch{spectrum:Vec<C>,work:Vec<C>,fft:Vec<C>}
+impl DualEnvelopePlan{
+    pub(crate) fn new(width:usize,bands:[(f64,f64);2])->Self{
+        let weights=bands.map(|(_,sigma)|{
+            let r=(4.0*sigma+0.5) as isize;
+            let mut w:Vec<_>=(-r..=r).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+            let sum:f64=w.iter().sum();for v in &mut w{*v/=sum;}w
+        });
+        let radius=weights.iter().map(|w|w.len()/2).max().unwrap();
+        let n=smooth_fft_len(width+2*radius);
+        let (forward,inverse)=PAL_FFT_PLANNER.with(|planner|{
+            let mut p=planner.borrow_mut();
+            (p.plan_fft_forward(n),p.plan_fft_inverse(n))
+        });
+        let scratch_len=forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
+        let mut scratch=vec![C::default();scratch_len];
+        let kernels=std::array::from_fn(|b|{
+            let mut k=vec![C::default();n];
+            let r=weights[b].len()/2;
+            for (i,&w) in weights[b].iter().enumerate(){
+                let j=i as isize-r as isize;
+                let phase=C::from_polar(1.0,-std::f64::consts::TAU*bands[b].0*j as f64);
+                k[(-j).rem_euclid(n as isize) as usize]=phase*w;
+            }
+            forward.process_with_scratch(&mut k,&mut scratch);
+            for v in &mut k{*v/=n as f64;}k
+        });
+        let carriers=bands.map(|(cycles,_)|carrier(width,cycles));
+        Self{width,n,forward,inverse,kernels,weights,carriers,scratch_len}
+    }
+    pub(crate) fn scratch(&self)->DualEnvelopeScratch{
+        DualEnvelopeScratch{spectrum:vec![C::default();self.n],work:vec![C::default();self.n],fft:vec![C::default();self.scratch_len]}
+    }
+    pub(crate) fn apply(&self,row:&[f64],a:&mut[C],b:&mut[C],x0:usize,x1:usize,s:&mut DualEnvelopeScratch){
+        assert_eq!(row.len(),self.width);
+        assert_eq!(a.len(),self.width);assert_eq!(b.len(),self.width);
+        assert!(x0<=x1&&x1<=self.width);
+        for (z,&v) in s.spectrum[..self.width].iter_mut().zip(row){*z=C::new(v,0.0);}
+        s.spectrum[self.width..].fill(C::default());
+        self.forward.process_with_scratch(&mut s.spectrum,&mut s.fft);
+        for (band,dst) in [a,b].into_iter().enumerate(){
+            for ((v,&x),&k) in s.work.iter_mut().zip(&s.spectrum).zip(&self.kernels[band]){*v=x*k;}
+            self.inverse.process_with_scratch(&mut s.work,&mut s.fft);
+            let weights=&self.weights[band];
+            let r=weights.len()/2;
+            let carr=&self.carriers[band];
+            for x in x0..x1{
+                if x>=r&&x+r<self.width{
+                    dst[x]=(s.work[x]*carr[x])*2.0;
+                }else{
+                    // The original Gaussian reflects the modulated row,
+                    // not the unmodulated signal. Preserve that distinction.
+                    let mut sum=C::default();
+                    for (i,&w) in weights.iter().enumerate(){
+                        let j=index(x as isize+i as isize-r as isize,self.width,Boundary::Reflect);
+                        sum+=(carr[j]*row[j])*w;
+                    }
+                    dst[x]=sum*2.0;
+                }
+            }
+        }
+    }
+}
 pub(crate) struct ComplexRowFilter {
     width:usize,radius:usize,weights:Vec<f64>,offsets:Vec<usize>,
     left:Vec<usize>,right:Vec<usize>,plan:Option<Arc<GaussianFftPlan>>,
