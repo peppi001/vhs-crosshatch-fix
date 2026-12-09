@@ -78,6 +78,8 @@ struct Cli{
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..))] benchmark_fields:Option<u64>,
     /// Unmeasured warm-up fields before benchmarking.
     #[arg(long,default_value_t=12)] warmup:usize,
+    /// Zero-based first field for benchmark warm-up or PAL comparison.
+    #[arg(long,default_value_t=0)] start_field:usize,
     #[arg(long,value_enum,default_value="v5")] mode:Mode,
     #[arg(long,default_value_t=1.0)] ntsc_strength:f64,
     #[arg(long,default_value_t=0.0)] ntsc_coherent:f64,
@@ -85,6 +87,7 @@ struct Cli{
 }
 fn run()->Result<()> {
     let a=Cli::parse();
+    anyhow::ensure!(a.start_field==0||a.benchmark_fields.is_some()||a.verify_pal_fields.is_some()||a.compare_pal_fields.is_some(),"--start-field requires benchmark or PAL comparison");
     if a.threads>0 {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
@@ -100,8 +103,8 @@ fn run()->Result<()> {
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
     if let Some(n)=a.verify_pal_fields.or(a.compare_pal_fields) {
         anyhow::ensure!(a.fft_gaussian||a.fused_rows||a.pal_pair_cache||a.pal_fused_v4||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.fast_norm||a.pal_pipeline||a.pal_fused_analysis||a.pal_shared_analysis,"Select at least one PAL optimization for comparison");
-        let v=tbc::verify_pal(&job,&stop,usize::try_from(n)?)?;
-        println!("PAL comparison: {} fields | {} samples",v.fields,v.samples);
+        let v=tbc::verify_pal_range(&job,&stop,usize::try_from(n)?,a.start_field)?;
+        println!("PAL comparison: {} fields | {} samples | Start field (zero-based): {}",v.fields,v.samples,a.start_field);
         println!("Reference: direct FIR | Candidate: FFT={} Fused rows={} Pair cache={} Fused V4={} Fused pairs={} Half notch={} Fused V3={} Fused V5={} SIMD SOS={} Fast norm={} Packed highpass={} Sparse phase={} Pipeline={} Fused analysis={} Shared analysis={} Shared chroma={}",a.fft_gaussian,a.fused_rows,a.pal_pair_cache,a.pal_fused_v4,a.pal_fused_pairs,a.pal_half_notch,a.pal_fused_v3,a.pal_fused_v5,a.pal_simd_sos,a.fast_norm,a.pal_packed_highpass,a.pal_sparse_phase,a.pal_pipeline,a.pal_fused_analysis,a.pal_shared_analysis,a.pal_shared_chroma);
         println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
             100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
@@ -144,8 +147,9 @@ fn run()->Result<()> {
     }
     if let Some(n)=a.benchmark_fields {
         let n=usize::try_from(n)?;
-        let b=tbc::benchmark(&job,&stop,n,a.warmup)?;
+        let b=tbc::benchmark_range(&job,&stop,n,a.warmup,a.start_field)?;
         println!("Concurrent fields: {}",b.parallel_fields);
+        println!("Measured field range (zero-based, inclusive): {}..{}",a.start_field+a.warmup,a.start_field+a.warmup+b.fields-1);
         if b.system==vhs_crosshatch_fix::System::NTSC{println!("NTSC algorithm: {}",if a.ntsc_r3{"R3 (two-pass reference)"}else{"R4 (single-pass)"});}
         println!("Gaussian engine: {}",if b.options.fft_gaussian {"FFT (long horizontal FIR)"} else {"direct FIR"});
         println!("Fused rows: {}",if b.options.fused_rows{"on"}else{"off"});
@@ -182,11 +186,24 @@ fn run()->Result<()> {
         return Ok(());
     }
     let mut last=Instant::now();
+    let mut last_done=0usize;
     tbc::run(&job,&stop,|p|match p{
         Progress::Started{geometry,fields}=>eprintln!("Profile: {:?} | {}x{} | {} fields | Backend: CPU (Rust)",geometry.system,geometry.width,geometry.height,fields),
         Progress::Fields{done,total,fields_per_second}=>{if done==1||done==total||last.elapsed()>=Duration::from_secs(5){
-            eprintln!("Fields {done}/{total} ({:.2}%) | Avg {:.2} fields/s | ETA {:.0} s",100.0*done as f64/total as f64,fields_per_second,(total-done) as f64/fields_per_second);last=Instant::now();
+            let interval=last.elapsed().as_secs_f64().max(0.001);
+            let now=(done-last_done) as f64/interval;
+            eprintln!("Fields {done}/{total} ({:.2}%) | Now {:.2} fields/s | Avg {:.2} fields/s | ETA {:.0} s",100.0*done as f64/total as f64,now,fields_per_second,(total-done) as f64/fields_per_second);
+            last=Instant::now();last_done=done;
         }},
+        Progress::LumaProfile{seconds,write_seconds,timing}=>{
+            eprintln!("Luma processing: {:.3} s | Encode + buffered write/flush: {:.3} s | Read + unpack (batched): {:.3} s",seconds,write_seconds,timing.read_seconds);
+            if timing.fields>0&&timing.pal_stage_seconds.iter().any(|&v|v>0.0){
+                eprintln!("PAL full-run stage times (summed elapsed, not wall time):");
+                for (name,value) in ["V2 notch","V3 harmonic","V4 phase/IIR","V5 preparation","V5 temporal finish"].iter().zip(timing.pal_stage_seconds){
+                    eprintln!("  {name}: {:.3} s | {:.2} ms/field",value,1000.0*value/timing.fields as f64);
+                }
+            }
+        },
         Progress::Chroma{done,total}=>{if done==0||done==total||last.elapsed()>=Duration::from_secs(5){eprintln!("Copy chroma: {done}/{total} ({:.2}%)",100.0*done as f64/total as f64);last=Instant::now();}},
         Progress::Completed{output}=>println!("Completed: {}",output.display()),
     })?;Ok(())

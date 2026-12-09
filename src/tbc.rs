@@ -14,7 +14,7 @@ struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
 pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options,pub parallel_fields:usize,pub sync_io:bool}
 #[derive(Clone,Debug)]
-pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
+pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
 fn sibling(p:&Path,s:&str)->PathBuf{
     let mut name=p.file_stem().unwrap_or_default().to_os_string();name.push(s);p.with_file_name(name)
@@ -346,6 +346,11 @@ pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub se
 /// Benchmark the actual streaming engine, including input reads and PAL
 /// look-ahead, but without producing any TBC output or copying chroma.
 pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Benchmark>{
+    benchmark_range(job,stop,count,warmup,0)
+}
+/// Start is the zero-based first warm-up field (or first measured field
+/// when warmup is zero). Preserve original PAL temporal context.
+pub fn benchmark_range(job:&Job,stop:&AtomicBool,count:usize,warmup:usize,start:usize)->Result<Benchmark>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
@@ -353,14 +358,15 @@ pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Ben
     let total=fields.len();
     let expected=(geometry.samples() as u64).checked_mul(total as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
-    ensure!(warmup<total&&count>0,"Not enough fields after warm-up; reduce --warmup");
-    let count=count.min(total-warmup);
+    let boundary=start.checked_add(warmup).context("Benchmark start overflow")?;
+    ensure!(boundary<total&&count>0,"Not enough fields after start and warm-up");
+    let count=count.min(total-boundary);
     let engine=Corrector::new(geometry.clone(),job.options)?;
     let mut started=Instant::now();
     let mut timing=IoTiming::default();
-    process_range(&engine,job,&chroma,&fields,0,warmup+count,warmup,stop,&mut timing,|i,corrected|{
+    process_range(&engine,job,&chroma,&fields,start,boundary+count,boundary,stop,&mut timing,|i,corrected|{
         std::hint::black_box(corrected);
-        if i+1==warmup{started=Instant::now();}
+        if warmup>0&&i+1==boundary{started=Instant::now();}
         Ok(())
     })?;
     Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields),io_timing:if timing.fields==count{Some(timing)}else{None},options:engine.options()})
@@ -392,13 +398,16 @@ impl FftComparison{
 // look-ahead beyond the requested output range. Temporary storage keeps
 // memory bounded; no user-visible output is published.
 pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    verify_pal_range(job,stop,count,0)
+}
+pub fn verify_pal_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
     let (g,fields)=load(&meta)?;
     ensure!(g.system==System::PAL,"PAL comparison requires PAL input");
-    let end=count.min(fields.len());
-    ensure!(end>0,"Comparison requires at least one field");
+    ensure!(start<fields.len()&&count>0,"Comparison requires at least one field in range");
+    let end=start.saturating_add(count).min(fields.len());
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
@@ -407,7 +416,7 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let mut temp=tempfile::tempfile()?;
     {
         let mut writer=BufWriter::with_capacity(g.samples()*2,&mut temp);
-        process_range(&reference,job,&chroma,&fields,0,end,0,stop,&mut IoTiming::default(),|_,out|{
+        process_range(&reference,job,&chroma,&fields,start,end,start,stop,&mut IoTiming::default(),|_,out|{
             let bytes:Vec<u8>=out.iter().flat_map(|x|x.to_le_bytes()).collect();
             writer.write_all(&bytes)?;
             Ok(())
@@ -418,7 +427,7 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let mut reader=BufReader::with_capacity(g.samples()*2,temp);
     let mut bytes=vec![0u8;g.samples()*2];
     let mut total=FftComparison::default();
-    process_range(&candidate,job,&chroma,&fields,0,end,0,stop,&mut IoTiming::default(),|_,out|{
+    process_range(&candidate,job,&chroma,&fields,start,end,start,stop,&mut IoTiming::default(),|_,out|{
         reader.read_exact(&mut bytes)?;
         total.fields+=1;
         total.samples+=out.len() as u64;
@@ -515,16 +524,23 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let mut j_stage=tempfile::NamedTempFile::new_in(parent)?;
     progress(Progress::Started{geometry:geometry.clone(),fields:total});
     let started=Instant::now();
+    let mut timing=IoTiming::default();
+    let mut write_seconds=0.0;
     {
         let mut writer=BufWriter::with_capacity(2*n,y_stage.as_file_mut());
-        process_range(&engine,job,&chroma,&fields,0,total,0,stop,&mut IoTiming::default(),|i,corrected|{
+        process_range(&engine,job,&chroma,&fields,0,total,0,stop,&mut timing,|i,corrected|{
+            let began=Instant::now();
             let mut bytes=Vec::with_capacity(2*n);for v in corrected{bytes.extend_from_slice(&v.to_le_bytes());}
             writer.write_all(&bytes)?;
+            write_seconds+=began.elapsed().as_secs_f64();
             progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
             Ok(())
         })?;
+        let began=Instant::now();
         writer.flush()?;
+        write_seconds+=began.elapsed().as_secs_f64();
     }
+    progress(Progress::LumaProfile{seconds:started.elapsed().as_secs_f64(),write_seconds,timing});
     cancelled(stop)?;
     let mut src=BufReader::new(File::open(&chroma)?);let mut buf=vec![0u8;8*1024*1024];let mut done=0u64;
     progress(Progress::Chroma{done,total:expected});
@@ -602,6 +618,12 @@ mod tests {
             assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
         })).unwrap();
         assert_eq!(seen,count);
+        let mut range_timing=IoTiming::default();
+        let mut seen_range=2;
+        pool.install(||process_range(&fused_engine,&Job{parallel_fields:3,options:fused_options,..job.clone()},&chroma,&meta,2,7,3,&stop,&mut range_timing,|i,v|{
+            assert_eq!(i,seen_range);assert_eq!(v,reference[i]);seen_range+=1;Ok(())
+        })).unwrap();
+        assert_eq!(seen_range,7);assert_eq!(range_timing.fields,4);
         let pipeline_options=Options{pal_pipeline:true,..fused_options};
         let pipeline_engine=Corrector::new(engine.geometry().clone(),pipeline_options).unwrap();
         let pipeline_job=Job{parallel_fields:3,options:pipeline_options,sync_io:false,..job.clone()};

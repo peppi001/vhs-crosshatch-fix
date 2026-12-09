@@ -34,6 +34,7 @@ impl App {
         for e in events{match e{
             Event::Progress(Progress::Started{geometry,fields})=>{self.status=format!("{:?}: {fields} fields, CPU",geometry.system);self.log.push_str(&format!("{}\n",self.status));},
             Event::Progress(Progress::Fields{done,total,fields_per_second})=>{self.luma=done as f32/total as f32;self.status=format!("Fields {done}/{total} | {fields_per_second:.2} fields/s | ETA {:.0} s",(total-done) as f64/fields_per_second);},
+            Event::Progress(Progress::LumaProfile{seconds,write_seconds,..})=>{self.log.push_str(&format!("Luma processing: {seconds:.3} s | Encode + write/flush: {write_seconds:.3} s\n"));},
             Event::Progress(Progress::Chroma{done,total})=>{self.chroma=done as f32/total.max(1) as f32;self.status=format!("Copy chroma: {:.1}%",100.0*self.chroma);},
             Event::Progress(Progress::Completed{..})=>{},
             Event::Finished(result)=>{done=true;self.status=match result{Ok(p)=>format!("Completed: {}",p.display()),Err(e)=>e};self.log.push_str(&format!("{}\n",self.status));},
