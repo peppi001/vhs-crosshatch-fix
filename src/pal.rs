@@ -71,6 +71,85 @@ fn v4_harmonic_rows(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usiz
                 }
             });
 }
+// Each SIMD lane owns a separate row and all three independent SOS
+// states. No fused multiply-add: keep the original scalar operation order.
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx")]
+unsafe fn sos_four_avx(v:&mut[[f64;4]],h:usize){
+    use std::arch::x86_64::*;
+    let p=SOS[h].map(|s|s.map(|x|_mm256_set1_pd(x)));
+    for reverse in [false,true]{
+        let first=if reverse{v.len()-1}else{0};
+        let start=_mm256_loadu_pd(v[first].as_ptr());
+        let mut state=ZI[h].map(|z|z.map(|x|_mm256_mul_pd(_mm256_set1_pd(x),start)));
+        for j in 0..v.len(){
+            let i=if reverse{v.len()-1-j}else{j};
+            let mut a=_mm256_loadu_pd(v[i].as_ptr());
+            for n in 0..3{
+                let c=&p[n];let z=&mut state[n];
+                let y=_mm256_add_pd(_mm256_mul_pd(c[0],a),z[0]);
+                z[0]=_mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(c[1],a),_mm256_mul_pd(c[3],y)),z[1]);
+                z[1]=_mm256_sub_pd(_mm256_mul_pd(c[2],a),_mm256_mul_pd(c[4],y));
+                a=y;
+            }
+            _mm256_storeu_pd(v[i].as_mut_ptr(),a);
+        }
+    }
+}
+fn avx_sos_available()->bool{
+    #[cfg(target_arch="x86_64")]
+    {std::arch::is_x86_feature_detected!("avx")}
+    #[cfg(not(target_arch="x86_64"))]
+    {false}
+}
+fn v4_harmonic_simd(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usize,sigma:f64,k:f64){
+    if !avx_sos_available(){
+        v4_harmonic_rows(z,unit,gate,corr,s,h,sigma,k);
+        return;
+    }
+    #[cfg(target_arch="x86_64")]
+    {
+        let carr=carrier(s.w,h as f64*1.254/FS);
+        let filter=ComplexRowFilter::new(s.w,sigma,R);
+        let edge=21;
+        corr.par_chunks_mut(s.w*4).with_min_len(parallel_min_len()).enumerate()
+            .for_each_init(||(
+                vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
+                vec![0.0;s.w],vec![[0.0;4];s.w+2*edge],filter.scratch()
+            ),|(refs,demod,coeff,pred,packed,scratch),(group,dst)|{
+                packed.fill([0.0;4]);
+                let mut active=[false;4];
+                for lane in 0..dst.len()/s.w{
+                    let start=(group*4+lane)*s.w;
+                    let gates=&gate[start..start+s.w];
+                    if gates.iter().all(|&v|v==0.0){continue}
+                    active[lane]=true;
+                    let units=&unit[start..start+s.w];
+                    let signal=&z[start..start+s.w];
+                    for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(demod.iter_mut()).zip(units).zip(&carr).zip(signal){
+                        *reference=phase.conj()*u.powu(h as u32);
+                        *d=reference.conj()*a;
+                    }
+                    filter.apply(demod,coeff,scratch);
+                    for ((v,&a),&b) in pred.iter_mut().zip(coeff.iter()).zip(refs.iter()){
+                        *v=(a*b).re*2.0;
+                    }
+                    for j in 0..edge{packed[j][lane]=2.0*pred[0]-pred[edge-j];}
+                    for x in 0..s.w{packed[edge+x][lane]=pred[x];}
+                    for j in 1..=edge{packed[edge+s.w+j-1][lane]=2.0*pred[s.w-1]-pred[s.w-1-j];}
+                }
+                if !active.iter().any(|&v|v){return}
+                // Runtime AVX detection above; each unaligned load/store
+                // accesses one initialized four-f64 array.
+                unsafe{sos_four_avx(packed,h-1);}
+                for (lane,row) in dst.chunks_mut(s.w).enumerate(){
+                    if !active[lane]{continue}
+                    let start=(group*4+lane)*s.w;
+                    for (x,v) in row.iter_mut().enumerate(){*v+=k*gate[start+x]*packed[edge+x][lane];}
+                }
+            });
+    }
+}
 fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
     let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
@@ -143,7 +222,7 @@ fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool)->Vec<u16>{
     let taper=blur(&mask,s,1.2,3.0,N);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=blur(&mag(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
     let q=line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
@@ -152,6 +231,10 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bo
     let unit=map(&q,|v|*v/(v.norm()+1e-6));
     let mut corr=vec![0.0;s.len()];
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+        if simd_sos{
+            v4_harmonic_simd(&z,&unit,&gate,&mut corr,s,h,sigma,k);
+            continue;
+        }
         if fused_v4{
             v4_harmonic_rows(&z,&unit,&gate,&mut corr,s,h,sigma,k);
             continue;
@@ -229,7 +312,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch);
@@ -239,7 +322,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused,fused_v4);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -455,6 +538,30 @@ mod v5_row_tests{
                         assert_eq!(q,env(&hp,&carrier(s.w,f),s,sigma,R));
                     }else{assert!(q.is_empty());}
                 }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod simd_sos_tests{
+    use super::*;
+    #[test]
+    fn four_row_sos_matches_scalar(){
+        let s=Shape{h:11,w:1135};
+        let z:Vec<f64>=(0..s.len()).map(|i|28000.0+(i*71%5000) as f64).collect();
+        let unit:Vec<C>=(0..s.len()).map(|i|C::from_polar(0.9,(i*31%1000) as f64*0.02)).collect();
+        let gate:Vec<f64>=(0..s.len()).map(|i|if i/s.w==2||i%s.w<185{0.0}else{(i%100) as f64/100.0}).collect();
+        for fft in [false,true]{
+            with_fft_gaussian(fft,||{
+                let mut reference=vec![0.0;s.len()];
+                let mut actual=reference.clone();
+                for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+                    v4_harmonic_rows(&z,&unit,&gate,&mut reference,s,h,sigma,k);
+                    v4_harmonic_simd(&z,&unit,&gate,&mut actual,s,h,sigma,k);
+                    assert_eq!(reference,actual);
+                }
+                assert!(reference.iter().any(|v|v.abs()>1.0));
             });
         }
     }
