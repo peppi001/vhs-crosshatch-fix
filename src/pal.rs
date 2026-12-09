@@ -168,12 +168,68 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bo
 fn envelope(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary,fused:bool)->Vec<C>{
     if fused{env_fused(a,c,s,sigma,b)}else{env(a,c,s,sigma,b)}
 }
+// The V5 high-pass and its horizontal complex envelopes are independent
+// by row. One shared high-pass can feed both temporal harmonics without
+// materializing any full-field real or modulated intermediate.
+struct V5RowScratch {
+    hp:Vec<f64>,modulated:Vec<C>,
+    low:ComplexRowScratch,first:ComplexRowScratch,second:Option<ComplexRowScratch>,
+}
+fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)>)->(Vec<C>,Vec<C>){
+    assert_eq!(input.len(),s.len());
+    let low=ComplexRowFilter::new(s.w,18.0,R);
+    let carr1=carrier(s.w,first.0);
+    let filter1=ComplexRowFilter::new(s.w,first.1,R);
+    let carr2=second.map(|(f,_)|carrier(s.w,f));
+    let filter2=second.map(|(_,sigma)|ComplexRowFilter::new(s.w,sigma,R));
+    let make_scratch=||V5RowScratch{
+        hp:vec![0.0;s.w],modulated:vec![C::default();s.w],
+        low:low.scratch(),first:filter1.scratch(),second:filter2.as_ref().map(|f|f.scratch())
+    };
+    let process=|scratch:&mut V5RowScratch,row:&[u16],dst1:&mut[C],dst2:Option<&mut[C]>|{
+        low.apply_real(row,&mut scratch.hp,&mut scratch.low);
+        for (v,&a) in scratch.hp.iter_mut().zip(row){*v=a as f64-*v;}
+        for ((v,&a),&c) in scratch.modulated.iter_mut().zip(&scratch.hp).zip(&carr1){*v=c*a;}
+        filter1.apply(&scratch.modulated,dst1,&mut scratch.first);
+        for v in dst1{*v=*v*2.0;}
+        if let Some(dst)=dst2{
+            let carr=carr2.as_ref().expect("second carrier");
+            let filter=filter2.as_ref().expect("second filter");
+            for ((v,&a),&c) in scratch.modulated.iter_mut().zip(&scratch.hp).zip(carr){*v=c*a;}
+            filter.apply(&scratch.modulated,dst,scratch.second.as_mut().expect("second scratch"));
+            for v in dst{*v=*v*2.0;}
+        }
+    };
+    let mut a=vec![C::default();s.len()];
+    let mut b=if second.is_some(){vec![C::default();s.len()]}else{Vec::new()};
+    if second.is_some(){
+        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w))
+            .for_each_init(make_scratch,|scratch,((a,b),row)|process(scratch,row,a,Some(b)));
+    }else{
+        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(input.par_chunks(s.w))
+            .for_each_init(make_scratch,|scratch,(a,row)|process(scratch,row,a,None));
+    }
+    (a,b)
+}
+fn line_mode_magnitude(a:&[C],s:Shape,lag:usize)->Vec<f64>{
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,dst)|{
+        let center=&a[r*s.w..(r+1)*s.w];
+        let f=(r+lag)%s.h;let b=(r+s.h-lag)%s.h;
+        let forward=&a[f*s.w..(f+1)*s.w];
+        let back=&a[b*s.w..(b+1)*s.w];
+        for (((v,&q),&f),&b) in dst.iter_mut().zip(center).zip(forward).zip(back){
+            *v=((q*2.0-f-b)*0.25).norm();
+        }
+    });
+    out
+}
 pub struct Prepared {
     z:Vec<u16>, temporal:Option<Temporal>,
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch);
@@ -190,9 +246,17 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     if !temporal{return Prepared{z,temporal:None,stage_seconds}}
     let began=Instant::now();
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
-    let ch=blur(&mag(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
-    let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
-    let amp=blur(&mag(&q),s,1.4,6.0,R);
+    let ch=if fused_v5{
+        let (e,_)=hp_envelope_rows(c,s,(0.25,6.0),None);
+        blur(&mag(&e),s,1.2,5.0,R)
+    }else{blur(&mag(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R)};
+    let amp=if fused_v5{
+        let (e,_)=hp_envelope_rows(y,s,(1.254/FS,9.0),None);
+        blur(&line_mode_magnitude(&e,s,2),s,1.4,6.0,R)
+    }else{
+        let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
+        blur(&mag(&q),s,1.4,6.0,R)
+    };
     let weight=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
     let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
     let gradient:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|{
@@ -201,8 +265,13 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
         ((lo[r*s.w+h]-lo[r*s.w+l])/(h-l) as f64).abs()+0.55*((lo[b*s.w+x]-lo[t*s.w+x])/(b-t) as f64).abs()
     }).collect();
     let edge=map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)));
-    let hp=highpass(&f,s,18.0);
-    let es=[envelope(&hp,&carrier(s.w,1.881/FS),s,9.0,R,fused),envelope(&hp,&carrier(s.w,3.135/FS),s,8.0,R,fused)];
+    let es=if fused_v5{
+        let (a,b)=hp_envelope_rows(&z,s,(1.881/FS,9.0),Some((3.135/FS,8.0)));
+        [a,b]
+    }else{
+        let hp=highpass(&f,s,18.0);
+        [envelope(&hp,&carrier(s.w,1.881/FS),s,9.0,R,fused),envelope(&hp,&carrier(s.w,3.135/FS),s,8.0,R,fused)]
+    };
     stage_seconds[3]=began.elapsed().as_secs_f64();
     Prepared{z,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es}),stage_seconds}
 }
@@ -362,6 +431,30 @@ mod v3_row_tests{
                 let actual=v3(&y,&c,&g,true,true);
                 assert_eq!(reference,actual);
                 assert!(reference.iter().zip(&y).any(|(&a,&b)|a!=b));
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod v5_row_tests{
+    use super::*;
+    #[test]
+    fn v5_highpass_envelopes_match_reference(){
+        let s=Shape{h:9,w:1135};
+        let a:Vec<u16>=(0..s.len()).map(|i|(i*7919%65536) as u16).collect();
+        for fft in [false,true]{
+            with_fft_gaussian(fft,||{
+                let hp=highpass(&real(&a),s,18.0);
+                for (first,second) in [((0.25,6.0),None),((1.254/FS,9.0),None),((1.881/FS,9.0),Some((3.135/FS,8.0)))]{
+                    let (p,q)=hp_envelope_rows(&a,s,first,second);
+                    let expected=env(&hp,&carrier(s.w,first.0),s,first.1,R);
+                    assert_eq!(p,expected);
+                    assert_eq!(line_mode_magnitude(&p,s,2),mag(&line_mode(&expected,s,2)));
+                    if let Some((f,sigma))=second{
+                        assert_eq!(q,env(&hp,&carrier(s.w,f),s,sigma,R));
+                    }else{assert!(q.is_empty());}
+                }
             });
         }
     }

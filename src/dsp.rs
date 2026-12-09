@@ -300,7 +300,7 @@ pub(crate) struct ComplexRowFilter {
     width:usize,radius:usize,weights:Vec<f64>,offsets:Vec<usize>,
     left:Vec<usize>,right:Vec<usize>,plan:Option<Arc<GaussianFftPlan>>,
 }
-pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>}
+pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>,real:Vec<f64>}
 impl ComplexRowFilter {
     pub(crate) fn new(width:usize,sigma:f64,b:Boundary)->Self{
         assert!(width>0&&sigma>0.0);
@@ -318,7 +318,32 @@ impl ComplexRowFilter {
     pub(crate) fn scratch(&self)->ComplexRowScratch{
         let n=self.plan.as_ref().map_or(self.width+2*self.radius,|p|p.n);
         let fft=self.plan.as_ref().map_or(0,|p|p.scratch_len);
-        ComplexRowScratch{buf:vec![C::default();n],fft:vec![C::default();fft]}
+        ComplexRowScratch{buf:vec![C::default();n],fft:vec![C::default();fft],real:Vec::new()}
+    }
+    // Real u16 input uses the same horizontal Gaussian as gaussian(real()).
+    // Reuse the FFT plan and scratch, without a full-field conversion.
+    pub(crate) fn apply_real(&self,row:&[u16],dst:&mut[f64],scratch:&mut ComplexRowScratch){
+        let w=self.width;let r=self.radius;
+        assert_eq!(row.len(),w);assert_eq!(dst.len(),w);
+        if let Some(p)=&self.plan{
+            let buf=&mut scratch.buf;
+            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=C::new(v as f64,0.0);}
+            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=C::new(row[i] as f64,0.0);}
+            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=C::new(row[i] as f64,0.0);}
+            buf[w+2*r..].fill(C::default());
+            p.forward.process_with_scratch(buf,&mut scratch.fft);
+            for (v,&k) in buf.iter_mut().zip(&p.kernel){*v*=k;}
+            p.inverse.process_with_scratch(buf,&mut scratch.fft);
+            for (d,v) in dst.iter_mut().zip(&buf[r..r+w]){*d=v.re;}
+        }else{
+            let buf=&mut scratch.real;
+            buf.resize(w+2*r,0.0);
+            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=v as f64;}
+            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=row[i] as f64;}
+            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=row[i] as f64;}
+            let offsets:Vec<_>=(0..self.weights.len()).collect();
+            gaussian_convolve(buf,dst,&offsets,&self.weights,false);
+        }
     }
     pub(crate) fn apply(&self,row:&[C],dst:&mut[C],scratch:&mut ComplexRowScratch){
         let w=self.width;let r=self.radius;
