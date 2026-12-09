@@ -23,7 +23,7 @@ The expected input triplet is `recording.tbc`, `recording_chroma.tbc`, and `reco
 
 The input JSON identifies the video system automatically. There are no algorithm-selection, strength, benchmark, or experimental optimization switches in the application.
 
-- PAL: alpha.40 unified V6, one final quantization, packed notch and analysis, shared spatial and temporal FFTs, combined temporal response and sparse analysis. Up to 12 concurrent fields; pair cache and input prefetch are enabled when multiple workers are available.
+- PAL: alpha.40 unified V6, one final quantization, packed notch and analysis, shared spatial and temporal FFTs, combined temporal response and sparse analysis. Up to 12 concurrent fields; pair cache and input prefetch are always enabled.
 - NTSC: existing optimized R4 single-pass engine, default strengths 1.0 / 0.0 / 1.0, unchanged automatic scheduling.
 - Both profiles use bounded asynchronous luma output. CPU worker count is automatic.
 
@@ -41,6 +41,6 @@ For a CLI-only build, use `cargo build --release --no-default-features`. The GUI
 
 ## Architecture and development
 
-The reusable library and TBC adapter are independent of the CLI and GUI. Both application front ends use the same fixed profile constructor. Legacy numerical paths and comparison routines remain in the library for regression testing during this cleanup; they are not accessible through the executable. The previous application switches and development history are available in Git history.
+The reusable library and TBC adapter are independent of the CLI and GUI. Both application front ends use the same geometry-based library and fixed streaming engine. The old PAL and NTSC algorithms and application comparison modes have been removed from the library and application. The previous implementations and development history remain available in Git history. Low-level numerical reference tests are retained where useful.
 
 No video, RF, or TBC recordings are included. Keep original input files and apply correction only where needed.
