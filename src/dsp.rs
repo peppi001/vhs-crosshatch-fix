@@ -146,20 +146,19 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
             convolve(src,T::lanes_mut(dst),offsets,&weights);
         });
     }else{
-        let lo=r.min(s.w);
-        let hi=s.w.saturating_sub(r).max(lo);
+        // Pad each row once, then use the same SIMD kernel for every output
+        // sample, including the boundary. All taps retain their original order.
+        let left:Vec<_>=(-radius..0).map(|j|index(j,s.w,b)).collect();
+        let right:Vec<_>=(0..radius).map(|j|index(s.w as isize+j,s.w,b)).collect();
         let offsets:Vec<_>=(0..weights.len()).map(|j|j*T::LANES).collect();
-        let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
-            if (lo..hi).contains(&x){Vec::new()}else{(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
-        }).collect();
-        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)|{
-            if hi>lo{convolve(T::lanes(row),T::lanes_mut(&mut dst[lo..hi]),&offsets,&weights);}
-            for x in (0..lo).chain(hi..s.w){
-                let mut sum=T::default();
-                for (&i,&k) in lookup[x].iter().zip(&weights){sum=sum+row[i]*k;}
-                dst[x]=sum;
-            }
-        });
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len())
+            .zip(a.par_chunks(s.w).with_min_len(parallel_min_len()))
+            .for_each_init(||vec![T::default();s.w+2*r],|padded,(dst,row)|{
+                for (d,&i) in padded[..r].iter_mut().zip(&left){*d=row[i];}
+                padded[r..r+s.w].copy_from_slice(row);
+                for (d,&i) in padded[r+s.w..].iter_mut().zip(&right){*d=row[i];}
+                convolve(T::lanes(padded),T::lanes_mut(dst),&offsets,&weights);
+            });
     }
     out
 }
@@ -192,9 +191,18 @@ pub fn smooth(v:f64)->f64 {let v=v.clamp(0.0,1.0); v*v*(3.0-2.0*v)}
 pub fn u16_round(v:f64)->u16 {v.clamp(0.0,65535.0).round_ties_even() as u16}
 pub fn real(a:&[u16])->Vec<f64>{map(a,|&v|v as f64)}
 pub fn carrier(n:usize,cycles:f64)->Vec<C>{(0..n).map(|i|C::from_polar(1.0,-std::f64::consts::TAU*cycles*i as f64)).collect()}
-pub fn modulate(a:&[f64],c:&[C],s:Shape)->Vec<C>{a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,&v)|c[i%s.w]*v).collect()}
+pub fn modulate(a:&[f64],c:&[C],s:Shape)->Vec<C>{
+    let mut out=vec![C::default();s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len())
+        .zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+            for ((d,&v),&phase) in dst.iter_mut().zip(row).zip(c){*d=phase*v;}
+        });
+    out
+}
 pub fn env(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
-    map(&gaussian(&modulate(a,c,s),s,sigma,false,b),|v|*v*2.0)
+    let mut out=gaussian(&modulate(a,c,s),s,sigma,false,b);
+    out.par_iter_mut().with_min_len(parallel_min_len()).for_each(|v|*v=*v*2.0);
+    out
 }
 pub fn mag(a:&[C])->Vec<f64>{map(a,|v|v.norm())}
 pub fn highpass(a:&[f64],s:Shape,sigma:f64)->Vec<f64>{zip(a,&gaussian(a,s,sigma,false,Boundary::Reflect),|x,y|x-y)}
@@ -203,8 +211,17 @@ pub fn line_mode(a:&[C],s:Shape,lag:usize)->Vec<C>{
 }
 pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     let rot=carrier(s.h,mode);
-    let modulated:Vec<_>=a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,v)|*v*rot[i/s.w]).collect();
-    gaussian(&modulated,s,2.2,true,Boundary::Reflect).into_par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,v)|v*rot[i/s.w].conj()).collect()
+    let mut modulated=vec![C::default();s.len()];
+    modulated.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w))
+        .zip(rot.par_iter()).for_each(|((dst,row),&phase)|{
+            for (d,&v) in dst.iter_mut().zip(row){*d=v*phase;}
+        });
+    let mut out=gaussian(&modulated,s,2.2,true,Boundary::Reflect);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(rot.par_iter()).for_each(|(row,&phase)|{
+        let phase=phase.conj();
+        for v in row{*v=*v*phase;}
+    });
+    out
 }
 pub fn hilbert_mag(a:&[f64],s:Shape)->Vec<f64>{
     let mut plan=FftPlanner::<f64>::new();let forward=plan.plan_fft_forward(s.w);let inverse=plan.plan_fft_inverse(s.w);
@@ -288,6 +305,20 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                     }
                 }
             }
+        }
+    }
+    #[test] fn rowwise_phase_matches_reference(){
+        let s=Shape{h:19,w:41};
+        let a:Vec<_>=(0..s.len()).map(|i|((i*73%997) as f64-498.0)/13.0).collect();
+        let c=carrier(s.w,0.25);
+        let expected:Vec<_>=a.iter().enumerate().map(|(i,&v)|c[i%s.w]*v).collect();
+        assert_eq!(modulate(&a,&c,s),expected);
+        for mode in [0.0,0.25,-0.25,0.5]{
+            let rot=carrier(s.h,mode);
+            let rotated:Vec<_>=expected.iter().enumerate().map(|(i,v)|*v*rot[i/s.w]).collect();
+            let projected:Vec<_>=reference_gaussian(&rotated,s,2.2,true,Boundary::Reflect).into_iter()
+                .enumerate().map(|(i,v)|v*rot[i/s.w].conj()).collect();
+            assert_eq!(project(&expected,s,mode),projected);
         }
     }
     #[test] fn scalar_convolution_matches_dispatch(){

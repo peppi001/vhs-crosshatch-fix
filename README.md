@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.4 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.5 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -14,6 +14,8 @@ Phase-selective correction of periodic VHS luminance interference in PAL and NTS
 - CI builds Windows x64 and Linux x86-64 native candidates and runs synthetic tests. Real footage regression, CPU throughput and GUI runtime are separate release gates.
 
 Alpha.4 adds bounded NTSC field-level scheduling on the same Rayon pool, with ordered output, a separate benchmark warm-up boundary and no nested splitting inside field workers. `--parallel-fields 0` selects up to eight concurrent fields automatically, `1` retains the previous scheduling, and explicit values are limited to the worker count and 16. PAL scheduling remains unchanged. Disabled coherent-mode filtering and unused single-mode energy calculations are skipped, and edge square roots are reused without changing the filter formulas. A synthetic test compares field-worker output with intra-field output exactly. CPU scaling and real-footage equivalence still need verification.
+
+Alpha.5 extends SIMD convolution to all horizontal samples by padding each row with the original boundary convention. Row-major modulation, projection, edge calculation and NTSC correction avoid repeated per-sample division/remainder and reuse buffers for in-place operations. The exact filter arithmetic and f64 precision are retained. The test-only alpha.4 NTSC implementation remains a regression oracle; no recording is included. Real performance and reference footage validation are still required.
 
 ## Build and run
 
