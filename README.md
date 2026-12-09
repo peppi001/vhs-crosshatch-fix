@@ -1,14 +1,15 @@
 # VHS Crosshatch Fix
 
-Native CPU-only Rust correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files.
+A native Rust application for correcting periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. Processing runs entirely on the CPU.
 
 ## Usage
 
-Run the executable without arguments to open the desktop GUI, or specify an input luma TBC:
+Start the executable without arguments to open the desktop GUI. Select the input luma TBC file and start correction.
+
+On Windows:
 
 ```powershell
 .\vhs-crosshatch-fix.exe "recording.tbc"
-.\vhs-crosshatch-fix.exe "recording.tbc" --output "corrected.tbc"
 ```
 
 On Linux:
@@ -17,30 +18,50 @@ On Linux:
 ./vhs-crosshatch-fix recording.tbc
 ```
 
-The expected input triplet is `recording.tbc`, `recording_chroma.tbc`, and `recording.tbc.json`. The output triplet is named `recording_CrosshatchFix*` by default. Luma is corrected; chroma and metadata are copied unchanged. Existing files are never intentionally overwritten. Cancellation is cooperative.
+The program automatically detects PAL or NTSC from the input JSON metadata and applies the corresponding correction. No algorithm configuration is required.
 
-## Fixed profiles
+The input consists of three files:
 
-The input JSON identifies the video system automatically. There are no algorithm-selection, strength, benchmark, or experimental optimization switches in the application.
+- `recording.tbc`
+- `recording_chroma.tbc`
+- `recording.tbc.json`
 
-- PAL: alpha.40 unified V6, one final quantization, packed notch and analysis, shared spatial and temporal FFTs, combined temporal response and sparse analysis. Up to 12 concurrent fields; pair cache and input prefetch are always enabled.
-- NTSC: existing optimized R4 single-pass engine, default strengths 1.0 / 0.0 / 1.0, unchanged automatic scheduling.
-- Both profiles use bounded asynchronous luma output. CPU worker count is automatic.
+The corresponding output files are:
 
-The alpha.40 PAL sparse and dense paths matched over 865,401,180 samples (2,436 fields); their normal luma outputs had identical SHA-256 hashes. This is a numerical regression result, not a universal picture-quality guarantee. The simplified application still requires PAL and NTSC regression testing before release.
+- `recording_CrosshatchFix.tbc`
+- `recording_CrosshatchFix_chroma.tbc`
+- `recording_CrosshatchFix.tbc.json`
 
-## Build
+Only the luma samples are corrected. Chroma and JSON metadata are copied unchanged. Existing files are not overwritten. Processing can be cancelled.
+
+To specify a different output filename, use `--output` or the GUI output file selector.
+
+## Processing
+
+- **PAL:** Spatial and temporal crosshatch correction with motion-aware weighting.
+- **NTSC:** Phase-selective crosshatch correction in a single pass.
+
+Both formats use automatic CPU scheduling and bounded asynchronous input and output. No GPU runtime or Python installation is required.
+
+## Build and test
 
 ```sh
 cargo test --release --no-default-features
 cargo build --release
-cargo run --release -- --help
 ```
 
-For a CLI-only build, use `cargo build --release --no-default-features`. The GUI requires a compatible desktop and system graphics libraries. No GPU runtime or Python is required.
+The GUI requires a compatible desktop and system graphics libraries. For a CLI-only build, use `cargo build --release --no-default-features`.
 
-## Architecture and development
+Windows and Linux executable archives are built by GitHub Actions.
 
-The reusable library and TBC adapter are independent of the CLI and GUI. Both application front ends use the same geometry-based library and fixed streaming engine. The old PAL and NTSC algorithms and application comparison modes have been removed from the library and application. The previous implementations and development history remain available in Git history. Low-level numerical reference tests are retained where useful.
+## Source layout
 
-No video, RF, or TBC recordings are included. Keep original input files and apply correction only where needed.
+- `src/pal.rs`: PAL correction.
+- `src/ntsc.rs`: NTSC correction.
+- `src/dsp.rs`: Shared numerical operations.
+- `src/lib.rs`: Video geometry and correction interface.
+- `src/tbc.rs`: TBC file handling and bounded field processing.
+- `src/main.rs`: Command-line interface.
+- `src/gui.rs`: Desktop interface.
+
+Keep original input files and apply correction only where needed. No video, RF, or TBC recordings are included in this repository.

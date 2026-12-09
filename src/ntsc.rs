@@ -25,7 +25,7 @@ fn edges(a:&[f64],s:Shape)->Vec<f64>{
     });
     max_filter(&blur(&delta,s,1.0,2.0,R),s,1,4)
 }
-// R4: one analysis of the original luma, one envelope per harmonic,
+// One analysis of the input luma, one envelope per harmonic,
 // one projection per phase mode, and a single final subtraction.
 // The strong and weak gates are blended as complementary attenuation,
 // not as two full-strength estimates of the same interference.
@@ -53,7 +53,7 @@ pub(super) fn correct(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<u16>,[f6
     let (top,bottom)=g.bounds();
     let modes1=[(0.25,0.85,65.0),(-0.25,0.85,65.0)];
     let modes2=[(0.5,0.99,80.0)];
-    // Use the narrower horizontal envelopes from the R3 residual estimator.
+    // Use narrow horizontal envelopes to follow local interference.
     // They follow local changes in the interference more closely.
     for (h,sigma,modes) in [
         (1,12.0,&modes1[..]),

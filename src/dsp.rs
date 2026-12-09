@@ -213,7 +213,7 @@ fn gaussian_fft<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,b:Boundary,weights:&[
         });
     out
 }
-// A reusable horizontal complex Gaussian filter for row-local PAL V4.
+// A reusable horizontal complex Gaussian filter for row-local PAL processing.
 // The FIR/FFT selection, coefficients, padding and operation order match
 // gaussian() exactly. Scratch is private to each Rayon work item.
 // Two modulated Gaussian envelopes of the same real row. Share the
@@ -817,7 +817,7 @@ mod packed_notch_tests{
 mod tests {
     use super::*;
 
-    // Preserve the alpha.2 convolution as the independent numerical oracle.
+    // Independent direct convolution for numerical verification.
     fn reference_gaussian<T>(a:&[T], s:Shape, sigma:f64, vertical:bool, b:Boundary)->Vec<T>
 where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
     if sigma<=0.0 {return a.to_vec()}
@@ -898,7 +898,7 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                 }
             }
         }
-        // Verify that the experimental choice is restored after the scope.
+        // Verify that the scoped FFT setting is restored.
         assert!(!FFT_GAUSSIAN.with(Cell::get));
     }
     #[test] fn rowwise_phase_matches_reference(){

@@ -33,8 +33,8 @@ fn sos_row(row:&[f64],h:usize,v:&mut Vec<f64>){
         v.reverse();
     }
 }
-// PAL geometry is fixed by Corrector::new. Cache the exact original V3
-// taper, including the same vertical-then-horizontal FIR arithmetic.
+// PAL geometry is fixed by Corrector::new. Cache the spatial taper,
+// preserving vertical-then-horizontal FIR arithmetic.
 fn spatial_taper(g:&Geometry)->&'static [f64]{
     static TAPER:std::sync::OnceLock<Vec<f64>>=std::sync::OnceLock::new();
     TAPER.get_or_init(||field_worker(||{
@@ -194,7 +194,7 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
                 for x in g.x0..g.x1{corr[x]+=(1.0-budget[x])*k*pg[x]*sos_buf[21+x];}
             }
             // Third phase-tracked harmonic has no overlapping fixed
-            // estimate. Retain the original V4 filter and gain.
+            // estimate. Apply its phase-tracked filter and gain.
             if phase_needed{
                 let h=2;let (order,_,k)=adaptive[h];
                 for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(modulated.iter_mut()).zip(u).zip(&ac[h]).zip(input){
@@ -209,7 +209,7 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
         });
     out
 }
-// Same finite Gaussian and reflected boundary as the V6 reference.
+// Finite Gaussian filtering with reflected boundaries.
  // Pack two real amplitude rows to avoid a separate complex transform
  // for each real row; the vertical FIR retains its original tap order.
 fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
@@ -251,7 +251,7 @@ fn chroma_magnitude_rows(c:&[u16],s:Shape)->Vec<f64>{
             });
     out
 }
-// Both V6 phase-dependent gates are zero unless chroma exceeds 3500.
+// Both phase-dependent gates are zero unless chroma exceeds 3500.
 // Preserve every full phase row used by adaptive filtering, all rows
 // contributing to the amplitude Gaussian (radius 6), and the +/-2
 // line-mode neighbors. Chroma, fixed harmonics and temporal neighbor

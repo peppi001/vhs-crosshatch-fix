@@ -50,7 +50,7 @@ impl eframe::App for App{
         self.poll();let busy=self.worker.is_some();
         if busy{ctx.request_repaint_after(Duration::from_millis(100));}
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("VHS Crosshatch Fix");ui.label(concat!("Version ",env!("CARGO_PKG_VERSION")," • Native Rust CPU candidate"));
+            ui.heading("VHS Crosshatch Fix");ui.label(concat!("Version ",env!("CARGO_PKG_VERSION")," • Native Rust CPU"));
             ui.separator();
             ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal(|ui|{
