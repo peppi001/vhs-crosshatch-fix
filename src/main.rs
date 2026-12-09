@@ -26,7 +26,7 @@ struct Cli{
     #[arg(long)] sync_io:bool,
     /// Use the original R4 numerical path instead of automatic optimization.
     #[arg(long,conflicts_with_all=["fft_gaussian","fast_norm","fused_rows","symmetric_fir"])] reference_dsp:bool,
-    /// Row-local R4 modulation and vertical projection.
+    /// Row-local modulation (PAL experimental) and R4 vertical projection.
     #[arg(long)] fused_rows:bool,
     /// Compare fused R4 against the original R4 with the same numerical options.
     #[arg(long,conflicts_with_all=["benchmark_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","ntsc_r3"],value_parser=clap::value_parser!(u64).range(1..))] verify_fused_fields:Option<u64>,
@@ -34,7 +34,7 @@ struct Cli{
     #[arg(long)] ntsc_r3:bool,
     /// Compare R4 against R3 over N input fields, without writing output files.
     #[arg(long,conflicts_with_all=["benchmark_fields","verify_fast_fields","verify_fft_fields"],value_parser=clap::value_parser!(u64).range(1..))] verify_r4_fields:Option<u64>,
-    /// Experimental NTSC-only FFT implementation of long Gaussian FIR filters.
+    /// FFT implementation of long Gaussian FIR filters (experimental for PAL).
     #[arg(long)] fft_gaussian:bool,
     /// Experimental bounded-input complex magnitude using sqrt(re*re+im*im).
     #[arg(long)] fast_norm:bool,
@@ -42,6 +42,8 @@ struct Cli{
     #[arg(long)] symmetric_fir:bool,
     /// Compare standard direct filtering with fast norm and selected Gaussian options over N fields.
     #[arg(long,conflicts_with_all=["benchmark_fields","verify_fft_fields"],value_parser=clap::value_parser!(u64).range(1..))] verify_fast_fields:Option<u64>,
+    /// Compare selected PAL optimizations with direct FIR V5 over N fields.
+    #[arg(long,conflicts_with_all=["benchmark_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","verify_fused_fields","ntsc_r3"],value_parser=clap::value_parser!(u64).range(1..))] verify_pal_fields:Option<u64>,
     /// Compare direct and FFT NTSC outputs over N fields, without writing files.
     #[arg(long,conflicts_with="benchmark_fields",value_parser=clap::value_parser!(u64).range(1..))] verify_fft_fields:Option<u64>,
     /// Benchmark N fields without writing output files.
@@ -59,7 +61,7 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some()||a.reference_dsp||a.verify_pal_fields.is_some(){bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
@@ -68,6 +70,16 @@ fn run()->Result<()> {
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
+    if let Some(n)=a.verify_pal_fields {
+        anyhow::ensure!(a.fft_gaussian||a.fused_rows,"Select --fft-gaussian and/or --fused-rows for PAL comparison");
+        let v=tbc::verify_pal(&job,&stop,usize::try_from(n)?)?;
+        println!("PAL comparison: {} fields | {} samples",v.fields,v.samples);
+        println!("Reference: direct FIR | Candidate: FFT={} Fused rows={}",a.fft_gaussian,a.fused_rows);
+        println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
+            100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
+        anyhow::ensure!(v.changed==0,"PAL output differs from reference");
+        return Ok(());
+    }
     if let Some(n)=a.verify_fused_fields {
         let v=tbc::verify_fused(&job,&stop,usize::try_from(n)?)?;
         println!("Fused R4 comparison: {} fields | {} samples",v.fields,v.samples);
@@ -112,6 +124,14 @@ fn run()->Result<()> {
         println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);
         println!("Benchmark: {:.3} fields/s | {:.2}x real time (includes input reads; no output writes)",b.fields as f64/b.seconds,b.fields as f64/b.seconds/b.field_rate);
         if let Some(t)=b.io_timing {
+            if b.system==vhs_crosshatch_fix::System::PAL{
+                let sum=t.pal_stage_seconds.iter().sum::<f64>();
+                println!("PAL stage times (summed elapsed for measured output fields, including prior look-ahead; not wall time):");
+                for (name,seconds) in ["V2 notch","V3 harmonic","V4 phase/IIR","V5 preparation","V5 temporal finish"].iter().zip(t.pal_stage_seconds){
+                    println!("  {name}: {:.3} s | {:.2} ms/field | {:.1}%",seconds,1000.0*seconds/t.fields.max(1) as f64,100.0*seconds/sum.max(1e-12));
+                }
+                return Ok(());
+            }
             println!("Input pipeline: {}",if a.sync_io {"synchronous"} else {"prefetch"});
             println!("Read + unpack: {:.3} s | Input wait: {:.3} s | Filter batches: {:.3} s",t.read_seconds,t.wait_seconds,t.filter_seconds);
             println!("Read + unpack overlaps filtering in prefetch mode; these timings are not additive.");

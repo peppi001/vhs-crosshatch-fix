@@ -136,3 +136,21 @@ fn application_defaults_resolve_by_system(){
     let r3=Corrector::new(geometry(System::NTSC),Options{ntsc_r3:true,..o}).unwrap().options();
     assert!(r3.ntsc_r3 && !r3.fft_gaussian && !r3.fast_norm && !r3.fused_rows);
 }
+
+#[test]
+fn pal_fused_envelope_preserves_output(){
+    let g=geometry(System::PAL);
+    let y:Vec<u16>=(0..g.samples()).map(|i|(28000+(i*71%5000)) as u16).collect();
+    let c:Vec<u16>=(0..g.samples()).map(|i|[43767,32767,21767,32767][i%4]).collect();
+    let m=FieldMeta::default();
+    let r=Corrector::new(g.clone(),Options::default()).unwrap();
+    let a=Corrector::new(g.clone(),Options{fused_rows:true,..Options::default()}).unwrap();
+    let p=r.prepare(&y,&c,&m).unwrap();
+    let q=a.prepare(&y,&c,&m).unwrap();
+    assert_eq!(r.finish(&p,&[(&p,2)]),a.finish(&q,&[(&q,2)]));
+    let b=Corrector::new(g,Options{fft_gaussian:true,fused_rows:true,..Options::default()}).unwrap();
+    let q=b.prepare(&y,&c,&m).unwrap();
+    let expected=r.finish(&p,&[(&p,2)]);
+    let actual=b.finish(&q,&[(&q,2)]);
+    assert!(expected.iter().zip(actual).all(|(&x,y)|x.abs_diff(y)<=1));
+}

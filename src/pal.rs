@@ -4,6 +4,7 @@ use super::{gate,valid_row,FieldMeta,Geometry};
 use crate::dsp::*;
 use num_complex::Complex64 as C;
 use rayon::prelude::*;
+use std::time::Instant;
 const FS:f64=17.734375;
 const R:Boundary=Boundary::Reflect;
 const N:Boundary=Boundary::Nearest;
@@ -49,22 +50,22 @@ fn v2(y:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
         }
     });out
 }
-fn v3(v:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
+fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool)->Vec<u16>{
     let s=g.shape();let a=map(c,|&v|v as f64-32767.0);
     let ch=mag(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N));
     let z=real(v);let mut corr=vec![0.0;s.len()];
     for (f,sigma,k,th) in [(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)]{
-        let carr=carrier(s.w,f/FS);let e=env(&z,&carr,s,sigma,N);
+        let carr=carrier(s.w,f/FS);let e=envelope(&z,&carr,s,sigma,N,fused);
         corr.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,a)|*a+=(e[i]*carr[i%s.w].conj()).re*smooth((2.0*ch[i]-1500.0)/5500.0)*((e[i].norm()-th)/(th*2.0)).clamp(0.0,1.0)*k);
     }
     let mask:Vec<f64>=(0..s.len()).map(|i|if (22..285).contains(&(i/s.w))&&(g.x0..g.x1).contains(&(i%s.w)){1.0}else{0.0}).collect();
     let taper=blur(&mask,s,1.2,3.0,N);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
-    let chrom=blur(&mag(&env(&real(c),&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R);
-    let q=line_mode(&env(&a,&carrier(s.w,1.254/FS),s,9.0,R),s,2);
+    let chrom=blur(&mag(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
+    let q=line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
     let amp=blur(&mag(&q),s,1.4,6.0,R);
     let gate:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect();
     let unit=map(&q,|v|*v/(v.norm()+1e-6));
@@ -79,16 +80,33 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry)->Vec<u16>{
         corr.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,v)|*v+=k*gate[i]*pred[i]);
     } zip(&z,&corr,|a,b|u16_round(a-b))
 }
+fn envelope(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary,fused:bool)->Vec<C>{
+    if fused{env_fused(a,c,s,sigma,b)}else{env(a,c,s,sigma,b)}
+}
 pub struct Prepared {
-    z:Vec<u16>, temporal:Option<Temporal>
+    z:Vec<u16>, temporal:Option<Temporal>,
+    pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool)->Prepared{
-    let s=g.shape();let z=v4(y,c,&v3(&v2(y,c,g),c,g),m,g);
-    if !temporal{return Prepared{z,temporal:None}}
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool)->Prepared{
+    let s=g.shape();
+    let began=Instant::now();
+    let z2=v2(y,c,g);
+    let v2_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let z3=v3(&z2,c,g,fused);
+    let v3_seconds=began.elapsed().as_secs_f64();
+    drop(z2);
+    let began=Instant::now();
+    let z=v4(y,c,&z3,m,g,fused);
+    let v4_seconds=began.elapsed().as_secs_f64();
+    drop(z3);
+    let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
+    if !temporal{return Prepared{z,temporal:None,stage_seconds}}
+    let began=Instant::now();
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
-    let ch=blur(&mag(&env(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R);
-    let q=line_mode(&env(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R),s,2);
+    let ch=blur(&mag(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
+    let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
     let amp=blur(&mag(&q),s,1.4,6.0,R);
     let weight=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
     let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
@@ -99,8 +117,9 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool)-
     }).collect();
     let edge=map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)));
     let hp=highpass(&f,s,18.0);
-    let es=[env(&hp,&carrier(s.w,1.881/FS),s,9.0,R),env(&hp,&carrier(s.w,3.135/FS),s,8.0,R)];
-    Prepared{z,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es})}
+    let es=[envelope(&hp,&carrier(s.w,1.881/FS),s,9.0,R,fused),envelope(&hp,&carrier(s.w,3.135/FS),s,8.0,R,fused)];
+    stage_seconds[3]=began.elapsed().as_secs_f64();
+    Prepared{z,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es}),stage_seconds}
 }
 pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Vec<u16>{
     let Some(t)=&p.temporal else{return p.z.clone()};

@@ -65,7 +65,7 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 pub struct Corrector {geometry:Geometry,options:Options}
 pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
-    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;let options=options.resolved(geometry.system);options.validate()?;anyhow::ensure!(!(options.fft_gaussian||options.fast_norm||options.symmetric_fir||options.fused_rows)||geometry.system==System::NTSC,"Experimental FFT Gaussian, fast norm, symmetric FIR and fused rows are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");Ok(Self{geometry,options})}
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;let options=options.resolved(geometry.system);options.validate()?;anyhow::ensure!(!(options.fast_norm||options.symmetric_fir)||geometry.system==System::NTSC,"Fast norm and symmetric FIR are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");Ok(Self{geometry,options})}
     pub fn geometry(&self)->&Geometry{&self.geometry}
     pub fn options(&self)->Options{self.options}
     /// Prepare a field once. PAL temporal context may reuse this result.
@@ -79,7 +79,7 @@ impl Corrector {
                 let (out,times)=dsp::with_symmetric_fir(self.options.symmetric_fir,||dsp::with_fft_gaussian(self.options.fft_gaussian,||if self.options.ntsc_r3{ntsc::correct_timed(y,c,meta,&self.geometry,self.options)}else{ntsc::correct_r4(y,c,meta,&self.geometry,self.options)}));
                 (Prepared::Ntsc(out),times)
             },
-            System::PAL=>(Prepared::Pal(pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal)),[0.0;3])
+            System::PAL=>(Prepared::Pal(dsp::with_fft_gaussian(self.options.fft_gaussian,||pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal,self.options.fused_rows))),[0.0;3])
         })
     }
     /// Neighbors must be same-parity, nonduplicate fields at distances 2 or 4.

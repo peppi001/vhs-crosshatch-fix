@@ -65,6 +65,7 @@ pub struct IoTiming {
     pub wait_seconds:f64,
     pub filter_seconds:f64,
     pub stage_seconds:[f64;3],
+    pub pal_stage_seconds:[f64;5],
     pub fields:usize,
 }
 struct BatchReader {
@@ -172,10 +173,20 @@ fn pal_neighbors(fields:&[FieldMeta],i:usize,temporal:bool)->Vec<usize>{
     [-4isize,-2,2,4].into_iter().filter_map(|d|i.checked_add_signed(d))
         .filter(|&k|k<fields.len()&&fields[k].is_first_field==fields[i].is_first_field&&!fields[k].is_duplicate_field&&!fields[i].is_duplicate_field).collect()
 }
+// Count preparation time for the measured output fields, even when a
+// field was prepared early as temporal look-ahead. These sums are not
+// wall-clock time, and exclude preparation of unused halo fields.
+fn record_pal(timing:&mut IoTiming,p:&Prepared,finish_seconds:f64){
+    if let Prepared::Pal(p)=p{
+        for (sum,value) in timing.pal_stage_seconds[..4].iter_mut().zip(p.stage_seconds){*sum+=value;}
+        timing.pal_stage_seconds[4]+=finish_seconds;
+        timing.fields+=1;
+    }
+}
 // Prepare independent PAL fields in bounded batches, retain the previous
 // four fields and look ahead by four. Finish only after every required
 // neighbor is ready, using precisely the original chronological order.
-fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     if start==end{return Ok(())}
     let temporal=engine.options().pal_temporal;
     let halo=if temporal{4}else{0};
@@ -198,15 +209,19 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
             }).collect();
             for (k,p) in prepared.into_iter().enumerate(){cache.insert(first+k,p?);}
         }
-        let outputs:Vec<Result<Vec<u16>>>=(i..next).into_par_iter().map(|k|{
+        let outputs:Vec<Result<(Vec<u16>,f64)>>=(i..next).into_par_iter().map(|k|{
             cancelled(stop)?;
             let indices=pal_neighbors(fields,k,temporal);
             let neighbors:Vec<_>=indices.iter().map(|&n|(&cache[&n],k.abs_diff(n))).collect();
-            Ok(crate::dsp::field_worker(||engine.finish(&cache[&k],&neighbors)))
+            let began=Instant::now();
+            let out=crate::dsp::field_worker(||engine.finish(&cache[&k],&neighbors));
+            Ok((out,began.elapsed().as_secs_f64()))
         }).collect();
         for (k,out) in outputs.into_iter().enumerate(){
             cancelled(stop)?;
-            consume(i+k,out?)?;
+            let (out,seconds)=out?;
+            if i+k>=batch_boundary{record_pal(timing,&cache[&(i+k)],seconds);}
+            consume(i+k,out)?;
         }
         i=next;
     }
@@ -217,7 +232,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     let n=geometry.samples();
     let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
     if geometry.system==System::PAL&&parallel>1{
-        return pal_range(engine,job,chroma,fields,start,end,batch_boundary,parallel,stop,consume);
+        return pal_range(engine,job,chroma,fields,start,end,batch_boundary,parallel,stop,timing,consume);
     }
     if parallel>1 {
         // Keep the warm-up and measured phases separate: no measured input
@@ -245,7 +260,9 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
                 }
             }
             let neighbors:Vec<_>=indices.iter().map(|&k|(&cache[&k],i.abs_diff(k))).collect();
+            let began=Instant::now();
             let corrected=engine.finish(&cache[&i],&neighbors);
+            if i>=batch_boundary{record_pal(timing,&cache[&i],began.elapsed().as_secs_f64());}
             consume(i,corrected)?;
         }
 
@@ -298,6 +315,51 @@ impl FftComparison{
 }
 /// Compare both engines on the same real NTSC inputs without producing files.
 /// This is intentionally a separate operation from throughput benchmarking.
+// Use the full temporal pipeline in both passes, including the original
+// look-ahead beyond the requested output range. Temporary storage keeps
+// memory bounded; no user-visible output is published.
+pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    cancelled(stop)?;
+    let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
+    let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
+    let (g,fields)=load(&meta)?;
+    ensure!(g.system==System::PAL,"PAL comparison requires PAL input");
+    let end=count.min(fields.len());
+    ensure!(end>0,"Comparison requires at least one field");
+    let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
+    for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
+    let selected=job.options.resolved(System::PAL);
+    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,..selected})?;
+    let candidate=Corrector::new(g.clone(),selected)?;
+    let mut temp=tempfile::tempfile()?;
+    {
+        let mut writer=BufWriter::with_capacity(g.samples()*2,&mut temp);
+        process_range(&reference,job,&chroma,&fields,0,end,0,stop,&mut IoTiming::default(),|_,out|{
+            let bytes:Vec<u8>=out.iter().flat_map(|x|x.to_le_bytes()).collect();
+            writer.write_all(&bytes)?;
+            Ok(())
+        })?;
+        writer.flush()?;
+    }
+    temp.seek(SeekFrom::Start(0))?;
+    let mut reader=BufReader::with_capacity(g.samples()*2,temp);
+    let mut bytes=vec![0u8;g.samples()*2];
+    let mut total=FftComparison::default();
+    process_range(&candidate,job,&chroma,&fields,0,end,0,stop,&mut IoTiming::default(),|_,out|{
+        reader.read_exact(&mut bytes)?;
+        total.fields+=1;
+        total.samples+=out.len() as u64;
+        for (p,&b) in bytes.chunks_exact(2).zip(&out){
+            let a=u16::from_le_bytes([p[0],p[1]]);
+            let d=a.abs_diff(b);
+            if d!=0{total.changed+=1;}
+            total.max_difference=total.max_difference.max(d);
+            total.squared_error+=(d as u128)*(d as u128);
+        }
+        Ok(())
+    })?;
+    Ok(total)
+}
 pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let options=job.options.resolved(System::NTSC);
     compare_engines(job,stop,count,Options{fft_gaussian:false,..options},Options{fft_gaussian:true,..options})
