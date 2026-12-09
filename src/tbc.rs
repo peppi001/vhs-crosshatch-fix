@@ -225,7 +225,7 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
                 cancelled(stop)?;
                 let (Prepared::Pal(p),Prepared::Pal(n))=(&cache[&a],&cache[&b]) else{unreachable!()};
                 let began=Instant::now();
-                let w=crate::dsp::field_worker(||crate::pal::pair_similarity(p,n,b-a,engine.geometry()));
+                let w=crate::dsp::field_worker(||crate::pal::pair_similarity(p,n,b-a,engine.geometry(),engine.options().pal_fused_pairs));
                 Ok(((a,b),w,began.elapsed().as_secs_f64()))
             }).collect();
             for result in results{
@@ -246,7 +246,7 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
                         let Prepared::Pal(p)=&cache[&n] else{unreachable!()};
                         (p,k.abs_diff(n),pairs[&(k.min(n),k.max(n))].as_slice())
                     }).collect();
-                    crate::pal::finish_cached(p,&cached,engine.geometry())
+                    crate::pal::finish_cached(p,&cached,engine.geometry(),engine.options().pal_fused_pairs)
                 }else{engine.finish(&cache[&k],&neighbors)}
             });
             Ok((out,began.elapsed().as_secs_f64()))
@@ -364,7 +364,7 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,..selected})?;
+    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,..selected})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {
@@ -557,6 +557,13 @@ mod tests {
         })).unwrap();
         assert_eq!(seen,count);
         assert_eq!(timing.fields,count-4);
+        let fused_options=Options{pal_fused_pairs:true,..cached_options};
+        let fused_engine=Corrector::new(engine.geometry().clone(),fused_options).unwrap();
+        seen=0;
+        pool.install(||process_range(&fused_engine,&Job{parallel_fields:3,options:fused_options,..job.clone()},&chroma,&meta,0,count,4,&stop,&mut IoTiming::default(),|i,v|{
+            assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
+        })).unwrap();
+        assert_eq!(seen,count);
     }
     #[test]
     fn bounded_pipeline_preserves_order_and_warmup(){

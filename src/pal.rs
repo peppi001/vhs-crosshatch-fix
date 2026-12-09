@@ -187,10 +187,15 @@ pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Ve
 
 // Symmetric part of the temporal motion weight, independent of the
 // direction-specific neighbor validity mask.
-pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<f64>{
+pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry,fused:bool)->Vec<f64>{
     let t=p.temporal.as_ref().expect("temporal field");
     let n=n.temporal.as_ref().expect("temporal neighbor");
     let s=g.shape();
+    if fused{
+        let (top,bottom)=g.bounds();
+        let scale=if d==2{1450.0}else{1150.0};
+        return pal_similarity_rows(&t.lo,&n.lo,&t.ch,&n.ch,&t.g,&n.g,s,top,bottom,g.x0,g.x1,scale);
+    }
     let err=blur(&zip(&t.lo,&n.lo,|a,b|(a-b).abs()),s,1.0,5.0,R);
     let cd=blur(&zip(&t.ch,&n.ch,|a,b|(a-b).abs()),s,1.0,5.0,R);
     let scale=if d==2{1450.0}else{1150.0};
@@ -201,7 +206,7 @@ pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<
 // Use the symmetric similarity once per pair. Apply the neighbor mask and
 // distance in the original order, and accumulate in chronological order.
 // No directional weight image needs to be allocated.
-pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry)->Vec<u16>{
+pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry,fused:bool)->Vec<u16>{
     let Some(t)=&p.temporal else{return p.z.clone()};
     let s=g.shape();
     assert!(neighbors.len()<=4);
@@ -214,6 +219,9 @@ pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
         for (x,v) in row.iter_mut().enumerate(){
             let i=r*s.w+x;
+            // The fused pair estimator deliberately omits rows and samples
+            // outside both gates. A zero current gate implies exact identity.
+            if fused&&t.g[i]==0.0{continue}
             let mut weights=[0.0;4];
             let mut sum=0.8;
             for (k,(n,d,w)) in neighbors.iter().enumerate(){
@@ -258,6 +266,33 @@ mod v4_tests{
                 }
                 assert!(reference.iter().any(|v|v.abs()>1.0));
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod pair_row_tests{
+    use super::*;
+    #[test]
+    fn fused_similarity_matches_full_blurs(){
+        let s=Shape{h:33,w:1135};
+        let a:Vec<_>=(0..s.len()).map(|i|(i*71%65536) as f64).collect();
+        let b:Vec<_>=(0..s.len()).map(|i|(i*13%65536) as f64).collect();
+        let c:Vec<_>=(0..s.len()).map(|i|(i*11%10000) as f64).collect();
+        let d:Vec<_>=(0..s.len()).map(|i|(i*19%10000) as f64).collect();
+        let ga:Vec<_>=(0..s.len()).map(|i|if i/s.w%5==0{0.0}else{1.0}).collect();
+        let gb=ga.clone();
+        let err=blur(&zip(&a,&b,|x,y|(x-y).abs()),s,1.0,5.0,R);
+        let cd=blur(&zip(&c,&d,|x,y|(x-y).abs()),s,1.0,5.0,R);
+        for scale in [1450.0,1150.0]{
+            let actual=pal_similarity_rows(&a,&b,&c,&d,&ga,&gb,s,0,s.h,185,1107,scale);
+            for r in 0..s.h{
+                for x in 185..1107{
+                    let i=r*s.w+x;
+                    let expected=if ga[i]==0.0{0.0}else{(-(err[i]/scale).powi(2)-(cd[i]/3000.0).powi(2)).exp()};
+                    assert_eq!(actual[i],expected);
+                }
+            }
         }
     }
 }

@@ -378,6 +378,59 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
 pub fn blur<T:GaussianSample>(a:&[T],s:Shape,sy:f64,sx:f64,b:Boundary)->Vec<T>{
     gaussian(&gaussian(a,s,sy,true,b),s,sx,false,b)
 }
+// Exact separable Gaussian of absolute luma/chroma differences, followed
+// by the PAL temporal similarity. Keep only the vertical tap halo and
+// the horizontal context of the active interval. The PAL geometry has
+// sufficient real samples on both sides, so horizontal reflection never
+// enters the requested output interval.
+pub(crate) fn pal_similarity_rows(
+    a:&[f64],b:&[f64],c:&[f64],d:&[f64],ga:&[f64],gb:&[f64],
+    s:Shape,top:usize,bottom:usize,x0:usize,x1:usize,scale:f64
+)->Vec<f64>{
+    assert!([a,b,c,d,ga,gb].iter().all(|v|v.len()==s.len()));
+    assert!(top<=bottom&&bottom<=s.h&&x0<x1&&x0>=20&&x1+20<=s.w);
+    let weights=|sigma:f64|{
+        let r=(4.0*sigma+0.5) as isize;
+        let mut v:Vec<_>=(-r..=r).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+        let sum:f64=v.iter().sum();for w in &mut v{*w/=sum;}v
+    };
+    let wy=weights(1.0);let wx=weights(5.0);
+    let left=x0-20;let width=x1-x0+40;let active=x1-x0;
+    let taps=wy.len();let mut ring_y=vec![0.0;taps*width];let mut ring_c=ring_y.clone();
+    let mut tags=vec![usize::MAX;taps];let mut offsets=vec![0;taps];
+    let horizontal:Vec<_>=(0..wx.len()).collect();
+    let mut vy=vec![0.0;width];let mut vc=vy.clone();
+    let mut hy=vec![0.0;active];let mut hc=hy.clone();
+    let mut out=vec![0.0;s.len()];
+    for r in top..bottom{
+        let start=r*s.w;
+        let ar=start+x0..start+x1;
+        if ga[ar.clone()].iter().zip(&gb[ar.clone()]).all(|(&x,&y)|x==0.0&&y==0.0){continue}
+        for (j,delta) in (-4isize..=4).enumerate(){
+            let row=index(r as isize+delta,s.h,Boundary::Reflect);
+            let slot=row%taps;
+            if tags[slot]!=row{
+                let base=row*s.w+left;
+                let dst=slot*width;
+                for x in 0..width{
+                    ring_y[dst+x]=(a[base+x]-b[base+x]).abs();
+                    ring_c[dst+x]=(c[base+x]-d[base+x]).abs();
+                }
+                tags[slot]=row;
+            }
+            offsets[j]=slot*width;
+        }
+        // Identical left-to-right tap order to the reference direct FIR.
+        gaussian_convolve(&ring_y,&mut vy,&offsets,&wy,false);
+        gaussian_convolve(&ring_c,&mut vc,&offsets,&wy,false);
+        gaussian_convolve(&vy,&mut hy,&horizontal,&wx,false);
+        gaussian_convolve(&vc,&mut hc,&horizontal,&wx,false);
+        for (x,v) in out[ar].iter_mut().enumerate(){
+            *v=(-(hy[x]/scale).powi(2)-(hc[x]/3000.0).powi(2)).exp();
+        }
+    }
+    out
+}
 pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64>{
     let horizontal=|a:&[f64],s:Shape,r:usize| -> Vec<f64> {
         if r==0{return a.to_vec()}
