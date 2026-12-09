@@ -148,16 +148,22 @@ pub(super) fn correct_r4(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->
     let (top,bottom)=g.bounds();
     let modes1=[(0.25,0.85,65.0),(-0.25,0.85,65.0)];
     let modes2=[(0.5,0.99,80.0)];
-    // Compromise bandwidths between the original strong and residual stages.
-    // These are candidate parameters, not a proven optimal fit.
+    // Use the narrower horizontal envelopes from the R3 residual estimator.
+    // They follow local changes in the interference more closely.
     for (h,sigma,modes,coherent_gain,coherent_threshold) in [
-        (1,14.0,&modes1[..],0.85,180.0),
-        (2,12.5,&modes2[..],0.75,160.0)
+        (1,12.0,&modes1[..],0.85,180.0),
+        (2,11.0,&modes2[..],0.75,160.0)
     ]{
         let carr=carrier(s.w,40.0*h as f64/s.w as f64);
         let q=env(&hp,&carr,s,sigma,R);
         let mag=gaussian(&amplitudes(&q,o.fast_norm),s,2.2,true,R);
-        let es:Vec<Vec<C>>=modes.iter().map(|&(mode,_,_)|project(&q,s,mode)).collect();
+        // Keep coherent texture out of the weak-mode confidence denominator.
+        // Work in the shared envelope, never on a second corrected Y field.
+        let baseline=gaussian(&q,s,2.2,true,R);
+        let alternating=zip(&q,&baseline,|a,b|*a-*b);
+        drop(baseline);
+        let weak_mag=gaussian(&amplitudes(&alternating,o.fast_norm),s,2.2,true,R);
+        let es:Vec<Vec<C>>=modes.iter().map(|&(mode,_,_)|project(&alternating,s,mode)).collect();
         let energies:Vec<f64>=if modes.len()==2 && o.ntsc_residual>0.0 {
             es.iter().map(|e|{
                 let sum:f64=(top..bottom).map(|r|(g.x0..g.x1).map(|x|{
@@ -178,7 +184,8 @@ pub(super) fn correct_r4(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->
                     let amp=amplitude(e[i],o.fast_norm);
                     let purity=amp/(mag[i]+1e-6);
                     let strong=gain*cg2[i]*eg2[i]*smooth((purity-0.50)/0.35)*smooth((amp-threshold)/threshold);
-                    let weak=0.98*cg3[i]*eg3[i]*smooth((purity-0.35)/0.40)*smooth((amp-22.0)/65.0)*ratio*o.ntsc_residual;
+                    let weak_purity=amp/(weak_mag[i]+1e-6);
+                    let weak=0.98*cg3[i]*eg3[i]*smooth((weak_purity-0.35)/0.40)*smooth((amp-22.0)/65.0)*ratio*o.ntsc_residual;
                     // Cap each projected mode at a unit attenuation. The
                     // residual contribution acts only on the unremoved part
                     // of that mode, rather than subtracting it twice.

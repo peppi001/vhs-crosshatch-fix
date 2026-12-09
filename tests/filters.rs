@@ -79,3 +79,30 @@ fn r4_suppresses_both_quarter_cycle_directions(){
         assert!(rms(&r4)<rms(&y)*0.7);
     }
 }
+
+#[test]
+fn r4_weak_crosshatch_on_coherent_texture(){
+    let g=geometry(System::NTSC);
+    let n=g.samples();
+    let c:Vec<u16>=(0..n).map(|i|[42767,32767,22767,32767][i%4]).collect();
+    let clean:Vec<u16>=(0..n).map(|i|{
+        let p=std::f64::consts::TAU*40.0*(i%g.width) as f64/g.width as f64;
+        (30000.0+1000.0*p.cos()).round() as u16
+    }).collect();
+    let y:Vec<u16>=(0..n).map(|i|{
+        let p=std::f64::consts::TAU*(40.0*(i%g.width) as f64/g.width as f64+(i/g.width) as f64*0.25);
+        (clean[i] as f64+250.0*p.cos()).round() as u16
+    }).collect();
+    let engine=Corrector::new(g.clone(),Options::default()).unwrap();
+    let m=FieldMeta::default();
+    let out=engine.finish(&engine.prepare(&y,&c,&m).unwrap(),&[]);
+    let clean_out=engine.finish(&engine.prepare(&clean,&c,&m).unwrap(),&[]);
+    let rms=|a:&[u16]|{
+        let mut sum=0.0;let mut n=0;
+        for r in 50..110{for x in 220..750{let i=r*g.width+x;sum+=(a[i] as f64-clean[i] as f64).powi(2);n+=1;}}
+        (sum/n as f64).sqrt()
+    };
+    eprintln!("Weak crosshatch over coherent texture: {:.2} -> {:.2} RMS; clean control {:.2}",rms(&y),rms(&out),rms(&clean_out));
+    assert!(rms(&out)<rms(&y)*0.7);
+    assert!(rms(&clean_out)<=1.0);
+}

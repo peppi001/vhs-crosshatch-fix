@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.10 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.11 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -26,6 +26,8 @@ Alpha.8 adds opt-in NTSC bounded complex magnitude via sqrt(re*re+im*im), still 
 Alpha.9 adds opt-in symmetric Gaussian FIR (`--symmetric-fir`), combining exactly equal coefficient pairs and using AVX/FMA where supported. The original weights and boundaries remain unchanged; the floating-point summation order differs. With `--fft-gaussian`, long horizontal kernels still use FFT and the remaining FIR kernels use the symmetric implementation. Unsupported CPUs fall back to direct FIR. The existing `--verify-fast-fields N` comparison uses original direct FIR and standard magnitude as the reference and applies the selected symmetric/FFT options plus fast magnitude to the candidate. Default processing remains unchanged. The alpha.8 combined experiment matched 47,866,000 samples exactly in the user's 200-field test; this does not establish equivalence for all input.
 
 Alpha.10 introduces the single-pass NTSC R4 candidate. It analyzes the original luma once, shares the high-pass and edge/chroma estimates, computes one complex envelope per harmonic and one projection per phase mode, and blends strong and weak attenuation as p + (1-p)*r. It performs one final protected-area subtraction and rounding. Candidate Gaussian sigmas 14 and 12.5 are compromises between R2 and R3; no intermediate corrected field is analyzed. This is a new algorithm, not a bit-exact optimization of R3. Use `--ntsc-r3` for the preserved reference, `--verify-r4-fields N` to quantify differences, and distinct output names for visual comparison. The NTSC residual control now sets weak-mode sensitivity in R4. PAL V5 is unchanged. Synthetic regression checks include quarter-cycle interference in both directions, protected areas, flat fields and colorless edges. Picture quality and real throughput must be evaluated before release.
+
+Alpha.11 corrects an R4 quality regression: use the R3 residual horizontal Gaussian sigmas (12 and 11), remove line-coherent content from the complex envelope for the alternating-mode projections, and compute a separate weak-mode magnitude denominator. The strong gate keeps its original magnitude reference and the optional coherent projection still uses the original envelope. One luma high-pass, one edge estimate, one harmonic envelope per harmonic and one final subtraction are retained. The change is not a second R2/R3 pass. A synthetic regression tests weak crosshatch on line-coherent texture and clean-texture preservation. Local numerical experiments on private reference footage supported the change, but Rust real-footage output and speed require validation. No footage is stored in this repository.
 
 ## Build and run
 
