@@ -25,7 +25,7 @@ impl App {
         };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
         std::thread::spawn(move||{
-            let result=tbc::run_with_output_queue(&job,&stop,true,|p|{let _=tx.send(Event::Progress(p));}).map_err(|e|format!("{e:#}"));
+            let result=tbc::run(&job,&stop,|p|{let _=tx.send(Event::Progress(p));}).map_err(|e|format!("{e:#}"));
             let _=tx.send(Event::Finished(result));
         });
     }
