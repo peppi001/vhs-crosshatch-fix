@@ -461,7 +461,7 @@ struct V5RowScratch {
     hp:Vec<f64>,modulated:Vec<C>,packed:Vec<C>,packed_out:Vec<C>,
     low:ComplexRowScratch,first:ComplexRowScratch,second:Option<ComplexRowScratch>,
 }
-fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)>,packed:bool,needed:Option<&[bool]>)->(Vec<C>,Vec<C>){
+fn hp_envelope_rows<T:Copy+Into<f64>+Send+Sync>(input:&[T],s:Shape,first:(f64,f64),second:Option<(f64,f64)>,packed:bool,needed:Option<&[bool]>)->(Vec<C>,Vec<C>){
     assert_eq!(input.len(),s.len());
     assert!(needed.map_or(true,|v|v.len()==s.h));
     let wanted=|r:usize|needed.map_or(true,|v|v[r]);
@@ -487,9 +487,9 @@ fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)
             for v in dst{*v=*v*2.0;}
         }
     };
-    let process=|scratch:&mut V5RowScratch,row:&[u16],dst1:&mut[C],dst2:Option<&mut[C]>|{
+    let process=|scratch:&mut V5RowScratch,row:&[T],dst1:&mut[C],dst2:Option<&mut[C]>|{
         low.apply_real(row,&mut scratch.hp,&mut scratch.low);
-        for (v,&a) in scratch.hp.iter_mut().zip(row){*v=a as f64-*v;}
+        for (v,&a) in scratch.hp.iter_mut().zip(row){*v=a.into()-*v;}
         envelopes(scratch,dst1,dst2);
     };
     // A real linear convolution acts independently on the real and
@@ -497,17 +497,17 @@ fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)
     // rows, with the original reflected halo, into one transform.
     // The following harmonic envelopes still use their original
     // separate complex filters; no temporal or spatial mixing occurs.
-    let process_pair=|scratch:&mut V5RowScratch,rows:&[u16],dst1:&mut[C],mut dst2:Option<&mut[C]>|{
+    let process_pair=|scratch:&mut V5RowScratch,rows:&[T],dst1:&mut[C],mut dst2:Option<&mut[C]>|{
         if rows.len()==s.w{
             process(scratch,rows,dst1,dst2);
             return
         }
         let (a,b)=rows.split_at(s.w);
-        for ((z,&x),&y) in scratch.packed.iter_mut().zip(a).zip(b){*z=C::new(x as f64,y as f64);}
+        for ((z,&x),&y) in scratch.packed.iter_mut().zip(a).zip(b){*z=C::new(x.into(),y.into());}
         low.apply(&scratch.packed,&mut scratch.packed_out,&mut scratch.low);
-        for ((v,&x),z) in scratch.hp.iter_mut().zip(a).zip(&scratch.packed_out){*v=x as f64-z.re;}
+        for ((v,&x),z) in scratch.hp.iter_mut().zip(a).zip(&scratch.packed_out){*v=x.into()-z.re;}
         envelopes(scratch,&mut dst1[..s.w],dst2.as_deref_mut().map(|d|&mut d[..s.w]));
-        for ((v,&x),z) in scratch.hp.iter_mut().zip(b).zip(&scratch.packed_out){*v=x as f64-z.im;}
+        for ((v,&x),z) in scratch.hp.iter_mut().zip(b).zip(&scratch.packed_out){*v=x.into()-z.im;}
         envelopes(scratch,&mut dst1[s.w..],dst2.map(|d|&mut d[s.w..]));
     };
     let mut a=vec![C::default();s.len()];
@@ -548,10 +548,140 @@ fn line_mode_magnitude(a:&[C],s:Shape,lag:usize,fast:bool)->Vec<f64>{
     out
 }
 pub struct Prepared {
-    z:Vec<u16>, temporal:Option<Temporal>,
+    z:Vec<u16>, float_z:Option<Vec<f64>>, temporal:Option<Temporal>,
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
+// V6 estimates a single spatial correction from a common floating-point
+// notch residual. The fixed and phase-tracked estimates for overlapping
+// harmonics share the correction budget instead of filtering each other's
+// already quantized outputs. This is intentionally a new algorithm.
+fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry,fast:bool)->Vec<f64>{
+    let s=g.shape();
+    let phase_gate=weights_rows(ch,amp,m,g,3500.0,8500.0,850.0,2300.0);
+    let taper=v3_taper(g);
+    let fixed=[(0.627,19.0,0.35,300.0),(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0)];
+    let adaptive=[(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)];
+    let fc=fixed.map(|(f,_,_,_)|carrier(s.w,f/FS));
+    let ac=adaptive.map(|(h,_,_)|carrier(s.w,h as f64*1.254/FS));
+    let ff=fixed.map(|(_,sigma,_,_)|ComplexRowFilter::new(s.w,sigma,N));
+    let af=adaptive.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
+    let (top,bottom)=g.bounds();
+    let mut out=base.to_vec();
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().skip(top).take(bottom-top)
+        .for_each_init(||{
+            let fs:[ComplexRowScratch;3]=std::array::from_fn(|i|ff[i].scratch());
+            let as_:[ComplexRowScratch;3]=std::array::from_fn(|i|af[i].scratch());
+            (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
+             vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),fs,as_)
+        },|(modulated,e,refs,pred,corr,budget,confidence,sos_buf,fs,as_),(r,dst)|{
+            if !valid_row(m,r){return}
+            let start=r*s.w;
+            let input=&base[start..start+s.w];
+            let u=&unit[start..start+s.w];
+            let pg=&phase_gate[start..start+s.w];
+            let fixed_active=(22..285).contains(&r);
+            for x in g.x0..g.x1{
+                confidence[x]=if fixed_active{
+                    let geo=((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0);
+                    0.85*geo*taper[start+x]*smooth((ch[start+x]-1500.0)/5500.0)
+                }else{0.0};
+            }
+            let fixed_needed=confidence[g.x0..g.x1].iter().any(|&v|v>0.0);
+            let phase_needed=pg[g.x0..g.x1].iter().any(|&v|v>0.0);
+            if !fixed_needed&&!phase_needed{return}
+            corr.fill(0.0);
+            // 0.627 MHz has only the fixed estimate. 1.26/2.51 MHz
+            // also have a phase-tracked estimate; use complementary gains.
+            for lane in 0..3{
+                budget.fill(0.0);
+                if fixed_needed{
+                    let (_,_,k,th)=fixed[lane];
+                    for ((v,&a),&c) in modulated.iter_mut().zip(input).zip(&fc[lane]){*v=c*a;}
+                    ff[lane].apply(modulated,e,&mut fs[lane]);
+                    for x in g.x0..g.x1{
+                        let q=e[x]*2.0;
+                        let w=confidence[x]*((magnitude(q,fast)-th)/(th*2.0)).clamp(0.0,1.0)*k;
+                        budget[x]=w;
+                        corr[x]+=w*(q*fc[lane][x].conj()).re;
+                    }
+                }
+                if lane==0||!phase_needed{continue}
+                let h=lane-1;
+                let (order,_,k)=adaptive[h];
+                for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(modulated.iter_mut()).zip(u).zip(&ac[h]).zip(input){
+                    *reference=phase.conj()*u.powu(order as u32);
+                    *d=reference.conj()*a;
+                }
+                af[h].apply(modulated,e,&mut as_[h]);
+                for ((v,&a),&b) in pred.iter_mut().zip(e.iter()).zip(refs.iter()){*v=(a*b).re*2.0;}
+                sos_row(pred,h,sos_buf);
+                for x in g.x0..g.x1{corr[x]+=(1.0-budget[x])*k*pg[x]*sos_buf[21+x];}
+            }
+            // Third phase-tracked harmonic has no overlapping fixed
+            // estimate. Retain the original V4 filter and gain.
+            if phase_needed{
+                let h=2;let (order,_,k)=adaptive[h];
+                for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(modulated.iter_mut()).zip(u).zip(&ac[h]).zip(input){
+                    *reference=phase.conj()*u.powu(order as u32);*d=reference.conj()*a;
+                }
+                af[h].apply(modulated,e,&mut as_[h]);
+                for ((v,&a),&b) in pred.iter_mut().zip(e.iter()).zip(refs.iter()){*v=(a*b).re*2.0;}
+                sos_row(pred,h,sos_buf);
+                for x in g.x0..g.x1{corr[x]+=k*pg[x]*sos_buf[21+x];}
+            }
+            for x in g.x0..g.x1{dst[x]=input[x]-corr[x];}
+        });
+    out
+}
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool)->Prepared{
+    let s=g.shape();
+    let began=Instant::now();
+    // One chroma confidence estimate for notch, spatial and temporal gates.
+    let ch=chroma_v4(c,s,true,fast);
+    let e=envelope(&real(y),&carrier(s.w,1.254/FS),s,9.0,R,true);
+    let (raw_amp,unit)=phase_and_unit(&e,s,fast);
+    drop(e);
+    let amp=blur(&raw_amp,s,1.4,6.0,R);
+    drop(raw_amp);
+    let analysis_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let crop=Shape{h:286,w:g.x1-g.x0};
+    let mut a=Vec::with_capacity(crop.len());
+    for r in 24..310{a.extend(y[r*s.w+g.x0..r*s.w+g.x1].iter().map(|&v|v as f64));}
+    let q=pal_notch_packed(&a,crop,FS);
+    let mut base=real(y);
+    let (top,bottom)=g.bounds();
+    for yy in 0..crop.h{
+        let r=yy+24;
+        if r<top||r>=bottom||!valid_row(m,r){continue}
+        for x in 0..crop.w{
+            let i=yy*crop.w+x;let dst=r*s.w+g.x0+x;
+            let fade=(yy.min(crop.h-1-yy) as f64/6.0).min(1.0)*(x.min(crop.w-1-x) as f64/12.0).min(1.0);
+            base[dst]=a[i]-q[i]*smooth((ch[dst]-1000.0)/3000.0)*fade;
+        }
+    }
+    let notch_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let spatial=unified_spatial(&base,&ch,&amp,&unit,m,g,fast);
+    drop(base);drop(unit);
+    let spatial_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let lo=blur(&spatial,s,0.65,5.0,R);
+    let weight=weights_rows(&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0);
+    let mut valid=vec![0.0;s.len()];
+    for (r,row) in valid.chunks_mut(s.w).enumerate(){if valid_row(m,r){row.fill(1.0);}}
+    let edge=if weight.iter().all(|&v|v==0.0){vec![1.0;s.len()]}else{
+        map(&blur(&gradient_rows(&lo,s),s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)))
+    };
+    // These are estimates of the remaining temporal harmonics on the
+    // unquantized spatial signal. Keep all neighboring active rows.
+    let needed:Vec<_>=(0..s.h).map(|r|r>=top&&r<bottom).collect();
+    let (a,b)=hp_envelope_rows(&spatial,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,Some(&needed));
+    let temporal_seconds=began.elapsed().as_secs_f64();
+    Prepared{z:y.to_vec(),float_z:Some(spatial),temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es:[a,b]}),
+        stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,temporal_seconds]}
+}
 pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool,packed_notch:bool,harmonic_simd:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
@@ -568,7 +698,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
-    if !temporal{return Prepared{z,temporal:None,stage_seconds}}
+    if !temporal{return Prepared{z,float_z:None,temporal:None,stage_seconds}}
     let began=Instant::now();
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
     let (ch,amp)=if let Some((ch,amp))=shared{(ch,amp)}else{
@@ -618,7 +748,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
         [envelope(&hp,&carrier(s.w,1.881/FS),s,9.0,R,fused),envelope(&hp,&carrier(s.w,3.135/FS),s,8.0,R,fused)]
     };
     stage_seconds[3]=began.elapsed().as_secs_f64();
-    Prepared{z,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es}),stage_seconds}
+    Prepared{z,float_z:None,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es}),stage_seconds}
 }
 pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Vec<u16>{
     let Some(t)=&p.temporal else{return p.z.clone()};
@@ -640,7 +770,7 @@ pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Ve
             for (n,w) in &weights{num+=n.es[b][i]*w[i];}
             corr+=[0.83,0.95][b]*t.g[i]*t.edge[i]*((e-num/sum)*refs[b][i%s.w].conj()).re;
         }
-        u16_round(p.z[i] as f64-corr)
+        u16_round(p.float_z.as_ref().map_or(p.z[i] as f64,|z|z[i])-corr)
     }).collect()
 }
 
@@ -680,7 +810,7 @@ pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:
             let i=r*s.w+x;
             // The fused pair estimator deliberately omits rows and samples
             // outside both gates. A zero current gate implies exact identity.
-            if fused&&t.g[i]==0.0{continue}
+            if fused&&t.g[i]==0.0{if let Some(z)=&p.float_z{*v=u16_round(z[i]);}continue}
             let mut weights=[0.0;4];
             let mut sum=0.8;
             for (k,(n,d,w)) in neighbors.iter().enumerate(){
@@ -693,7 +823,7 @@ pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:
                 for (k,(n,_,_)) in neighbors.iter().enumerate(){num+=n.es[b][i]*weights[k];}
                 corr+=[0.83,0.95][b]*t.g[i]*t.edge[i]*((e-num/sum)*refs[b][x].conj()).re;
             }
-            *v=u16_round(*v as f64-corr);
+            *v=u16_round(p.float_z.as_ref().map_or(*v as f64,|z|z[i])-corr);
         }
     });
     out
@@ -1013,5 +1143,29 @@ mod harmonic_simd_tests{
                 assert!(reference.iter().any(|v|v.abs()>1.0));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod unified_v6_tests{
+    use super::*;
+    #[test]
+    fn unified_output_preserves_protected_samples_and_cached_finish(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+3500.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
+        let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
+        with_fft_gaussian(true,||{
+            let p=prepare_v6(&y,&c,&m,&g,true);
+            let z=p.float_z.as_ref().unwrap();
+            assert!(z.iter().all(|v|v.is_finite()));
+            let sim=pair_similarity(&p,&p,2,&g,true);
+            let a=finish(&p,&[(&p,2)],&g);
+            let b=finish_cached(&p,&[(&p,2,&sim)],&g,true);
+            assert_eq!(a,b);
+            for i in 0..s.len(){if gate(&g,&m,i)==0.0{assert_eq!(a[i],y[i]);}}
+            assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
+        });
     }
 }

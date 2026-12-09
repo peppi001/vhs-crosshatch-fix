@@ -322,14 +322,14 @@ impl ComplexRowFilter {
     }
     // Real u16 input uses the same horizontal Gaussian as gaussian(real()).
     // Reuse the FFT plan and scratch, without a full-field conversion.
-    pub(crate) fn apply_real(&self,row:&[u16],dst:&mut[f64],scratch:&mut ComplexRowScratch){
+    pub(crate) fn apply_real<T:Copy+Into<f64>>(&self,row:&[T],dst:&mut[f64],scratch:&mut ComplexRowScratch){
         let w=self.width;let r=self.radius;
         assert_eq!(row.len(),w);assert_eq!(dst.len(),w);
         if let Some(p)=&self.plan{
             let buf=&mut scratch.buf;
-            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=C::new(v as f64,0.0);}
-            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=C::new(row[i] as f64,0.0);}
-            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=C::new(row[i] as f64,0.0);}
+            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=C::new(v.into(),0.0);}
+            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=C::new(row[i].into(),0.0);}
+            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=C::new(row[i].into(),0.0);}
             buf[w+2*r..].fill(C::default());
             p.forward.process_with_scratch(buf,&mut scratch.fft);
             for (v,&k) in buf.iter_mut().zip(&p.kernel){*v*=k;}
@@ -338,9 +338,9 @@ impl ComplexRowFilter {
         }else{
             let buf=&mut scratch.real;
             buf.resize(w+2*r,0.0);
-            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=v as f64;}
-            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=row[i] as f64;}
-            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=row[i] as f64;}
+            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=v.into();}
+            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=row[i].into();}
+            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=row[i].into();}
             let offsets:Vec<_>=(0..self.weights.len()).collect();
             gaussian_convolve(buf,dst,&offsets,&self.weights,false);
         }
