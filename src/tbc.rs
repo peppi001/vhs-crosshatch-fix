@@ -483,37 +483,41 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     verify_pal_range(job,stop,count,0)
 }
 pub fn verify_pal_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
-    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,false,false,false)
 }
 pub fn verify_pal_packed_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_packed_notch,"Packed notch comparison requires packed notch");
-    verify_pal_range_impl(job,stop,count,start,true,false,false,false,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,true,false,false,false,false,false,false,false)
 }
 pub fn verify_pal_harmonic_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_harmonic_simd,"Harmonic SIMD comparison requires harmonic SIMD");
-    verify_pal_range_impl(job,stop,count,start,false,true,false,false,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,true,false,false,false,false,false,false)
 }
 pub fn compare_pal_v6_baseline(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6,"V6 baseline comparison requires PAL V6");
-    verify_pal_range_impl(job,stop,count,start,false,false,true,false,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,true,false,false,false,false,false)
 }
 pub fn compare_pal_v6_analysis(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6_packed_analysis,"Packed analysis comparison requires packed analysis");
-    verify_pal_range_impl(job,stop,count,start,false,false,false,true,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,true,false,false,false,false)
 }
 pub fn compare_pal_v6_temporal(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6_shared_temporal,"Shared temporal comparison requires shared temporal FFT");
-    verify_pal_range_impl(job,stop,count,start,false,false,false,false,true,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false,true,false,false,false)
 }
 pub fn compare_pal_v6_spatial(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6_shared_spatial,"Shared spatial comparison requires shared spatial FFT");
-    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,true,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,true,false,false)
 }
 pub fn compare_pal_v6_combined(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6_combined_temporal,"Combined temporal comparison requires combined temporal FFT");
-    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,false,true)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,false,true,false)
 }
-fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packed_only:bool,harmonic_only:bool,v6_baseline:bool,v6_analysis:bool,v6_temporal:bool,v6_spatial:bool,v6_combined:bool)->Result<FftComparison>{
+pub fn compare_pal_v6_sparse(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
+    ensure!(job.options.pal_v6_sparse_analysis,"Sparse analysis comparison requires sparse analysis");
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false,false,false,false,true)
+}
+fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packed_only:bool,harmonic_only:bool,v6_baseline:bool,v6_analysis:bool,v6_temporal:bool,v6_spatial:bool,v6_combined:bool,v6_sparse:bool)->Result<FftComparison>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
@@ -524,7 +528,7 @@ fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packe
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),if packed_only{Options{pal_packed_notch:false,..selected}}else if harmonic_only{Options{pal_harmonic_simd:false,..selected}}else if v6_combined{Options{pal_v6_combined_temporal:false,..selected}}else if v6_spatial{Options{pal_v6_shared_spatial:false,..selected}}else if v6_temporal{Options{pal_v6_shared_temporal:false,pal_v6_combined_temporal:false,..selected}}else if v6_analysis{Options{pal_v6_packed_analysis:false,..selected}}else if v6_baseline{Options{pal_v6:false,pal_v6_packed_analysis:false,pal_v6_shared_temporal:false,pal_v6_shared_spatial:false,pal_v6_combined_temporal:false,pal_fused_v3:true,pal_fused_v4:true,pal_fused_v5:true,pal_packed_highpass:true,pal_fused_analysis:true,pal_shared_analysis:true,pal_shared_chroma:true,..selected}}else{Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,pal_prefetch:false,pal_packed_notch:false,pal_harmonic_simd:false,pal_v6:false,pal_v6_packed_analysis:false,pal_v6_shared_temporal:false,pal_v6_shared_spatial:false,pal_v6_combined_temporal:false,fast_norm:false,..selected}})?;
+    let reference=Corrector::new(g.clone(),if packed_only{Options{pal_packed_notch:false,..selected}}else if harmonic_only{Options{pal_harmonic_simd:false,..selected}}else if v6_sparse{Options{pal_v6_sparse_analysis:false,..selected}}else if v6_combined{Options{pal_v6_combined_temporal:false,..selected}}else if v6_spatial{Options{pal_v6_shared_spatial:false,..selected}}else if v6_temporal{Options{pal_v6_shared_temporal:false,pal_v6_combined_temporal:false,..selected}}else if v6_analysis{Options{pal_v6_packed_analysis:false,pal_v6_sparse_analysis:false,..selected}}else if v6_baseline{Options{pal_v6:false,pal_v6_packed_analysis:false,pal_v6_shared_temporal:false,pal_v6_shared_spatial:false,pal_v6_combined_temporal:false,pal_v6_sparse_analysis:false,pal_fused_v3:true,pal_fused_v4:true,pal_fused_v5:true,pal_packed_highpass:true,pal_fused_analysis:true,pal_shared_analysis:true,pal_shared_chroma:true,..selected}}else{Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,pal_prefetch:false,pal_packed_notch:false,pal_harmonic_simd:false,pal_v6:false,pal_v6_packed_analysis:false,pal_v6_shared_temporal:false,pal_v6_shared_spatial:false,pal_v6_combined_temporal:false,pal_v6_sparse_analysis:false,fast_norm:false,..selected}})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {

@@ -725,11 +725,44 @@ fn combined_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:us
         });
     (a,b)
 }
-pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool,shared_spatial:bool,combined_temporal:bool)->Prepared{
+// Fuse chroma modulation, horizontal filtering and magnitude in a
+// row-local loop; avoid a full-field complex chroma intermediate.
+fn chroma_magnitude_rows(c:&[u16],s:Shape,fast:bool)->Vec<f64>{
+    let carr=carrier(s.w,0.25);
+    let filter=ComplexRowFilter::new_fft(s.w,6.0,R);
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(c.par_chunks(s.w))
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),
+            |(row,e,scratch),(dst,src)|{
+                for ((v,&a),&c) in row.iter_mut().zip(src).zip(&carr){*v=c*(a as f64);}
+                filter.apply(row,e,scratch);
+                for (v,&q) in dst.iter_mut().zip(e.iter()){*v=magnitude(q*2.0,fast);}
+            });
+    out
+}
+// Both V6 phase-dependent gates are zero unless chroma exceeds 3500.
+// Preserve every full phase row used by adaptive filtering, all rows
+// contributing to the amplitude Gaussian (radius 6), and the +/-2
+// line-mode neighbors. Chroma, fixed harmonics and temporal neighbor
+// envelopes are never omitted on the basis of the current gate.
+fn sparse_v6_analysis(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool)->(Vec<f64>,Vec<f64>,Vec<C>){
+    let s=g.shape();
+    let ch=analysis_blur_packed(&chroma_magnitude_rows(c,s,fast),s,1.2,5.0);
+    let needed=phase_rows(&ch,m,g,3500.0);
+    if !needed.iter().any(|&v|v){
+        return (ch,vec![0.0;s.len()],vec![C::default();s.len()]);
+    }
+    let e=masked_envelope(y,s,1.254/FS,9.0,&needed);
+    let (raw_amp,unit)=phase_and_unit(&e,s,fast);
+    drop(e);
+    let amp=analysis_blur_packed(&raw_amp,s,1.4,6.0);
+    (ch,amp,unit)
+}
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool,shared_spatial:bool,combined_temporal:bool,sparse_analysis:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
-    let (ch,amp,unit)=v6_analysis(y,c,s,fast,packed_analysis);
+    let (ch,amp,unit)=if sparse_analysis{sparse_v6_analysis(y,c,m,g,fast)}else{v6_analysis(y,c,s,fast,packed_analysis)};
     let analysis_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let crop=Shape{h:286,w:g.x1-g.x0};
@@ -1243,7 +1276,7 @@ mod unified_v6_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let p=prepare_v6(&y,&c,&m,&g,true,false,false,false,false);
+            let p=prepare_v6(&y,&c,&m,&g,true,false,false,false,false,false);
             let z=p.float_z.as_ref().unwrap();
             assert!(z.iter().all(|v|v.is_finite()));
             let sim=pair_similarity(&p,&p,2,&g,true);
@@ -1357,5 +1390,41 @@ mod combined_temporal_tests{
                 }}
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod sparse_v6_tests{
+    use super::*;
+    #[test]
+    fn sparse_analysis_preserves_all_consumed_phase_rows_and_gates(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+3500.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|{
+            if (70..95).contains(&(i/s.w))||(220..235).contains(&(i/s.w)){[42767,32767,22767,32767][(i%s.w)%4]}else{32767}
+        }).collect();
+        let mut m=FieldMeta::default();m.dropouts.field_line.push(80);
+        with_fft_gaussian(true,||{
+            let (ch,amp,u)=v6_analysis(&y,&c,s,true,true);
+            let (ch2,amp2,u2)=sparse_v6_analysis(&y,&c,&m,&g,true);
+            assert_eq!(ch,ch2);
+            let needed=phase_rows(&ch,&m,&g,3500.0);
+            assert!(needed.iter().any(|&v|v));
+            assert!(needed.iter().any(|&v|!v));
+            for (ct,cs,at,as_) in [(3500.0,8500.0,850.0,2300.0),(4200.0,7000.0,1000.0,2200.0)]{
+                let a=weights_rows(&ch,&amp,&m,&g,ct,cs,at,as_);
+                let b=weights_rows(&ch2,&amp2,&m,&g,ct,cs,at,as_);
+                assert!(a.iter().zip(&b).all(|(a,b)|(a-b).abs()<1e-10));
+                for r in 0..s.h{
+                    if a[r*s.w..(r+1)*s.w].iter().any(|&v|v>0.0){
+                        assert_eq!(&u[r*s.w..(r+1)*s.w],&u2[r*s.w..(r+1)*s.w]);
+                    }
+                }
+            }
+            let a=prepare_v6(&y,&c,&m,&g,true,true,true,true,true,false);
+            let b=prepare_v6(&y,&c,&m,&g,true,true,true,true,true,true);
+            assert_eq!(finish(&a,&[],&g),finish(&b,&[],&g));
+        });
     }
 }
