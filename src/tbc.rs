@@ -252,12 +252,15 @@ pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
 pub fn verify_fast(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,symmetric_fir:false,..job.options},Options{fast_norm:true,..job.options})
 }
+pub fn verify_r4(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    compare_engines(job,stop,count,Options{ntsc_r3:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,..job.options},Options{ntsc_r3:false,..job.options})
+}
 fn compare_engines(job:&Job,stop:&AtomicBool,count:usize,reference:Options,candidate:Options)->Result<FftComparison>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
     let (g,fields)=load(&meta)?;
-    ensure!(g.system==System::NTSC,"FFT comparison requires NTSC input");
+    ensure!(g.system==System::NTSC,"Engine comparison requires NTSC input");
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let end=count.min(fields.len());

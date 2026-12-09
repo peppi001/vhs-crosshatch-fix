@@ -61,7 +61,9 @@ impl eframe::App for App{
                 ui.separator();ui.label(format!("Backend: CPU (Rayon, {} worker threads)",rayon::current_num_threads()));
                 ui.checkbox(&mut self.options.pal_temporal,"PAL V5 temporal correction");
                 ui.add(egui::Slider::new(&mut self.options.ntsc_strength,0.0..=1.0).text("NTSC strength"));
-                ui.add(egui::Slider::new(&mut self.options.ntsc_residual,0.0..=1.0).text("NTSC residual"));
+                ui.checkbox(&mut self.options.ntsc_r3,"NTSC R3 reference (two-pass)");
+                ui.label(if self.options.ntsc_r3{"NTSC: R3 reference"}else{"NTSC: R4 single-pass candidate"});
+                ui.add(egui::Slider::new(&mut self.options.ntsc_residual,0.0..=1.0).text(if self.options.ntsc_r3{"NTSC residual"}else{"NTSC weak-mode sensitivity"}));
                 ui.add(egui::Slider::new(&mut self.options.ntsc_coherent,0.0..=1.0).text("NTSC coherent (optional)"));
                 if ui.button("Start correction").clicked(){self.start();}
             });

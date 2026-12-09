@@ -1,4 +1,4 @@
-//! R2 phase-mode correction followed by R3 residual correction.
+//! Single-pass R4 phase-mode correction and preserved two-pass R3 reference.
 use super::{valid_row,FieldMeta,Geometry,Options};
 use crate::dsp::*;
 use rayon::prelude::*;
@@ -123,6 +123,101 @@ pub(super) fn correct_timed(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options
     }
     let out=apply(&base,&corr,&cg,g,m,o.ntsc_strength*o.ntsc_residual);
     (out,[chroma_seconds,r2_seconds,began.elapsed().as_secs_f64()])
+}
+
+// R4: one analysis of the original luma, one envelope per harmonic,
+// one projection per phase mode, and a single final subtraction.
+// The strong and weak gates are blended as complementary attenuation,
+// not as two full-strength estimates of the same interference.
+pub(super) fn correct_r4(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->(Vec<u16>,[f64;3]){
+    if o.ntsc_strength==0.0{return (y.to_vec(),[0.0;3])}
+    let s=g.shape();
+    let began=Instant::now();
+    let ch=chroma(c,s,o.fast_norm);
+    let chroma_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let a=real(y);
+    let cg2=map(&ch,|v|smooth((v-2500.0)/6500.0));
+    let cg3=map(&ch,|v|smooth((v-1800.0)/4500.0));
+    let edge=edges(&a,s);
+    let eg2=map(&edge,|v|(1.0/(1.0+(v/420.0).powi(2))).sqrt());
+    let eg3=map(&edge,|v|(1.0/(1.0+(v/650.0).powi(2))).sqrt());
+    let coherent=if o.ntsc_coherent==0.0{None}else{Some(map(&max_filter(&edge,s,0,20),|v|1.0/(1.0+(v/250.0).powi(2))))};
+    let hp=highpass(&a,s,14.0);
+    let mut corr=vec![0.0;s.len()];
+    let (top,bottom)=g.bounds();
+    let modes1=[(0.25,0.85,65.0),(-0.25,0.85,65.0)];
+    let modes2=[(0.5,0.99,80.0)];
+    // Compromise bandwidths between the original strong and residual stages.
+    // These are candidate parameters, not a proven optimal fit.
+    for (h,sigma,modes,coherent_gain,coherent_threshold) in [
+        (1,14.0,&modes1[..],0.85,180.0),
+        (2,12.5,&modes2[..],0.75,160.0)
+    ]{
+        let carr=carrier(s.w,40.0*h as f64/s.w as f64);
+        let q=env(&hp,&carr,s,sigma,R);
+        let mag=gaussian(&amplitudes(&q,o.fast_norm),s,2.2,true,R);
+        let es:Vec<Vec<C>>=modes.iter().map(|&(mode,_,_)|project(&q,s,mode)).collect();
+        let energies:Vec<f64>=if modes.len()==2 && o.ntsc_residual>0.0 {
+            es.iter().map(|e|{
+                let sum:f64=(top..bottom).map(|r|(g.x0..g.x1).map(|x|{
+                    let i=r*s.w+x;
+                    (amplitude(e[i],o.fast_norm)*cg3[i]).powi(2)
+                }).sum::<f64>()).sum();
+                sum/((bottom-top)*(g.x1-g.x0)) as f64
+            }).collect()
+        }else{Vec::new()};
+        for (k,e) in es.iter().enumerate(){
+            let (_,gain,threshold)=modes[k];
+            let ratio=if energies.len()==2{smooth((energies[k]/(energies[1-k]+1e-6)-0.8)/0.8)}else{1.0};
+            corr.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
+                if r<top||r>=bottom||!valid_row(m,r){return}
+                let start=r*s.w;
+                for x in g.x0..g.x1{
+                    let i=start+x;
+                    let amp=amplitude(e[i],o.fast_norm);
+                    let purity=amp/(mag[i]+1e-6);
+                    let strong=gain*cg2[i]*eg2[i]*smooth((purity-0.50)/0.35)*smooth((amp-threshold)/threshold);
+                    let weak=0.98*cg3[i]*eg3[i]*smooth((purity-0.35)/0.40)*smooth((amp-22.0)/65.0)*ratio*o.ntsc_residual;
+                    // Cap each projected mode at a unit attenuation. The
+                    // residual contribution acts only on the unremoved part
+                    // of that mode, rather than subtracting it twice.
+                    let weight=(strong+(1.0-strong)*weak).clamp(0.0,1.0);
+                    row[x]+=weight*(e[i]*carr[x].conj()).re;
+                }
+            });
+        }
+        // Coherent (zero line-phase) correction is still opt-in. It has no
+        // weak residual contribution, matching the old coherent policy.
+        if let Some(ref coherent)=coherent{
+            let e=project(&q,s,0.0);
+            corr.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
+                if r<top||r>=bottom||!valid_row(m,r){return}
+                let start=r*s.w;
+                for x in g.x0..g.x1{
+                    let i=start+x;
+                    let amp=amplitude(e[i],o.fast_norm);
+                    let w=coherent_gain*cg2[i]*coherent[i]*o.ntsc_coherent*
+                        smooth((amp/(mag[i]+1e-6)-0.50)/0.35)*smooth((amp-coherent_threshold)/coherent_threshold);
+                    row[x]+=w*(e[i]*carr[x].conj()).re;
+                }
+            });
+        }
+    }
+    let analysis_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    // Chroma and edge gates have already been applied per mode. Preserve
+    // the original active-area taper, dropout mask and ties-even rounding.
+    let mut out=y.to_vec();
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
+        if r<top||r>=bottom||!valid_row(m,r){return}
+        let taper=((r-top).min(bottom-1-r) as f64/5.0).min(1.0);
+        for x in g.x0..g.x1{
+            let horizontal=((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0);
+            if horizontal!=0.0{row[x]=u16_round(row[x] as f64-o.ntsc_strength*horizontal*taper*corr[r*s.w+x]);}
+        }
+    });
+    (out,[chroma_seconds,analysis_seconds,began.elapsed().as_secs_f64()])
 }
 
 #[cfg(test)]

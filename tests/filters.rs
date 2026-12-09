@@ -41,3 +41,41 @@ fn ntsc_disabled_is_identity(){
     let engine=Corrector::new(g,Options{ntsc_strength:0.0,..Default::default()}).unwrap();
     assert_eq!(engine.finish(&engine.prepare(&y,&c,&FieldMeta::default()).unwrap(),&[]),y);
 }
+
+#[test]
+fn r4_clean_and_colorless_signals_are_preserved(){
+    let g=geometry(System::NTSC);
+    let n=g.samples();
+    let c:Vec<u16>=(0..n).map(|i|[42767,32767,22767,32767][i%4]).collect();
+    let engine=Corrector::new(g.clone(),Options::default()).unwrap();
+    let m=FieldMeta::default();
+    let flat=vec![30000;n];
+    assert_eq!(engine.finish(&engine.prepare(&flat,&c,&m).unwrap(),&[]),flat);
+    let y:Vec<u16>=(0..n).map(|i|if i%g.width<g.width/2{24000}else{36000}).collect();
+    let no_color=vec![32767;n];
+    assert_eq!(engine.finish(&engine.prepare(&y,&no_color,&m).unwrap(),&[]),y);
+}
+#[test]
+fn r4_suppresses_both_quarter_cycle_directions(){
+    let g=geometry(System::NTSC);
+    let n=g.samples();
+    let c:Vec<u16>=(0..n).map(|i|[42767,32767,22767,32767][i%4]).collect();
+    let m=FieldMeta::default();
+    let engine=Corrector::new(g.clone(),Options::default()).unwrap();
+    let reference=Corrector::new(g.clone(),Options{ntsc_r3:true,..Options::default()}).unwrap();
+    for dir in [-1.0,1.0]{
+        let y:Vec<u16>=(0..n).map(|i|{
+            let phase=std::f64::consts::TAU*(40.0*(i%g.width) as f64/g.width as f64+dir*(i/g.width) as f64*0.25);
+            (30000.0+350.0*phase.cos()+250.0*(2.0*phase).cos()).round() as u16
+        }).collect();
+        let rms=|a:&[u16]|{
+            let mut sum=0.0;let mut n=0;
+            for r in 50..110{for x in 220..750{sum+=(a[r*g.width+x] as f64-30000.0).powi(2);n+=1;}}
+            (sum/n as f64).sqrt()
+        };
+        let r3=reference.finish(&reference.prepare(&y,&c,&m).unwrap(),&[]);
+        let r4=engine.finish(&engine.prepare(&y,&c,&m).unwrap(),&[]);
+        eprintln!("Synthetic direction {dir}: original {:.2}, R3 {:.2}, R4 {:.2} RMS",rms(&y),rms(&r3),rms(&r4));
+        assert!(rms(&r4)<rms(&y)*0.7);
+    }
+}

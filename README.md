@@ -1,13 +1,13 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.9 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.10 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
 ## Status
 
 - PAL V5: FFT notch, horizontal harmonic subtraction, phase-tracked SOS filter and same-parity temporal stage ported to Rust.
-- NTSC R3: R2 and residual phase-selective correction ported to Rust.
+- NTSC R4: experimental single-pass phase-selective correction is the default NTSC algorithm. The unchanged R3 two-pass engine remains available as a reference.
 - CPU execution uses Rayon, RustFFT, and double-precision numerical primitives. Alpha.3 uses runtime-dispatched AVX Gaussian kernels on x86-64, a portable scalar fallback, and direct row-major vertical filtering; the original tap order and coefficients are retained. Synthetic tests compare against the alpha.2 scalar convolution. Real-footage performance and equivalence must still be measured. Intermediate rounding and FFT operation order differ from the original; bit-exact equivalence and performance have **not** been established.
 - Shared library, TBC adapter, CLI and egui desktop GUI.
 - CPU-only execution is the permanent design. `--threads N` selects the worker count (0 = automatic); `--benchmark-fields N --warmup N` measures the real streaming engine without output files. NTSC input prefetch is implemented; asynchronous output, PAL prefetch and Windows native chroma copy/offload remain to be ported; chroma currently uses a bounded buffered copy.
@@ -24,6 +24,8 @@ Alpha.7 adds an opt-in NTSC-only experimental FFT implementation of the same fin
 Alpha.8 adds opt-in NTSC bounded complex magnitude via sqrt(re*re+im*im), still f64. The standard hypot-based path remains the default. Use `--fast-norm` with either FIR or FFT, and `--verify-fast-fields 50` (optionally with `--fft-gaussian`) to compare against direct FIR with standard magnitude. Concurrent NTSC benchmarks now report summed field elapsed times for chroma, R2 and R3 residual, excluding warm-up; these sums are not parallel wall-clock time or measured CPU time. Synthetic tests compare both fast magnitude and combined FFT/magnitude against the prior reference. The user's alpha.7 NTSC sample comparison reported zero differences across 50 fields; this is not proof of equivalence for all recordings.
 
 Alpha.9 adds opt-in symmetric Gaussian FIR (`--symmetric-fir`), combining exactly equal coefficient pairs and using AVX/FMA where supported. The original weights and boundaries remain unchanged; the floating-point summation order differs. With `--fft-gaussian`, long horizontal kernels still use FFT and the remaining FIR kernels use the symmetric implementation. Unsupported CPUs fall back to direct FIR. The existing `--verify-fast-fields N` comparison uses original direct FIR and standard magnitude as the reference and applies the selected symmetric/FFT options plus fast magnitude to the candidate. Default processing remains unchanged. The alpha.8 combined experiment matched 47,866,000 samples exactly in the user's 200-field test; this does not establish equivalence for all input.
+
+Alpha.10 introduces the single-pass NTSC R4 candidate. It analyzes the original luma once, shares the high-pass and edge/chroma estimates, computes one complex envelope per harmonic and one projection per phase mode, and blends strong and weak attenuation as p + (1-p)*r. It performs one final protected-area subtraction and rounding. Candidate Gaussian sigmas 14 and 12.5 are compromises between R2 and R3; no intermediate corrected field is analyzed. This is a new algorithm, not a bit-exact optimization of R3. Use `--ntsc-r3` for the preserved reference, `--verify-r4-fields N` to quantify differences, and distinct output names for visual comparison. The NTSC residual control now sets weak-mode sensitivity in R4. PAL V5 is unchanged. Synthetic regression checks include quarter-cycle interference in both directions, protected areas, flat fields and colorless edges. Picture quality and real throughput must be evaluated before release.
 
 ## Build and run
 
