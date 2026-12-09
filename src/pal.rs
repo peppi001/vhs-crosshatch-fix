@@ -71,12 +71,12 @@ fn v4_harmonic_rows(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usiz
                 }
             });
 }
-fn v2(y:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
+fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
     let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
     let a=crop(y,0.0);let ch=crop(c,32767.0);
     let amp=blur(&hilbert_mag(&ch,s),s,1.2,9.0,R);
-    let q=pal_notch(&a,s,FS);
+    let q=if half_notch{pal_notch_half(&a,s,FS)}else{pal_notch(&a,s,FS)};
     let mut out=y.to_vec();
     out.par_chunks_mut(g.width).with_min_len(parallel_min_len()).enumerate().skip(24).take(s.h).for_each(|(r,row)|{
         let yy=r-24;
@@ -128,10 +128,10 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
-    let z2=v2(y,c,g);
+    let z2=v2(y,c,g,half_notch);
     let v2_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let z3=v3(&z2,c,g,fused);
