@@ -262,17 +262,81 @@ fn masked_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Ve
         });
     out
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool)->Vec<u16>{
+// Compute the original geometric gate once per column and validity once
+// per row. The multiplication order is identical to the scalar reference.
+fn weights_rows(ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f64,as_:f64)->Vec<f64>{
+    let s=g.shape();
+    let (top,bottom)=g.bounds();
+    let taper:Vec<f64>=(g.x0..g.x1).map(|x|
+        ((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)
+    ).collect();
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+        .skip(top).take(bottom-top).for_each(|(r,dst)|{
+            if !valid_row(m,r){return}
+            let start=r*s.w+g.x0;
+            let end=r*s.w+g.x1;
+            for (((v,&c),&a),&t) in dst[g.x0..g.x1].iter_mut().zip(&ch[start..end]).zip(&amp[start..end]).zip(&taper){
+                *v=t*((c-ct)/cs).clamp(0.0,1.0)*((a-at)/as_).clamp(0.0,1.0);
+            }
+        });
+    out
+}
+// Generate the line-mode amplitude and normalized phase together.
+// The same magnitude feeds the Gaussian amplitude estimate and the
+// phase denominator; no reciprocal multiplication or FMA is introduced.
+fn phase_and_unit(a:&[C],s:Shape,fast:bool)->(Vec<f64>,Vec<C>){
+    let mut amp=vec![0.0;s.len()];
+    let mut unit=vec![C::default();s.len()];
+    amp.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(unit.par_chunks_mut(s.w)).enumerate().for_each(|(r,(dst,phase))|{
+        let center=&a[r*s.w..(r+1)*s.w];
+        let f=(r+2)%s.h;let b=(r+s.h-2)%s.h;
+        let forward=&a[f*s.w..(f+1)*s.w];
+        let back=&a[b*s.w..(b+1)*s.w];
+        for ((((v,u),&q),&f),&b) in dst.iter_mut().zip(phase).zip(center).zip(forward).zip(back){
+            let q=(q*2.0-f-b)*0.25;
+            *v=magnitude(q,fast);
+            *u=q/(*v+1e-6);
+        }
+    });
+    (amp,unit)
+}
+fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,dst)|{
+        let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
+        let row=&lo[r*s.w..(r+1)*s.w];
+        let top=&lo[t*s.w..(t+1)*s.w];
+        let bottom=&lo[b*s.w..(b+1)*s.w];
+        let dy=(b-t) as f64;
+        for (x,v) in dst.iter_mut().enumerate(){
+            let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
+            *v=((row[h]-row[l])/(h-l) as f64).abs()+0.55*((bottom[x]-top[x])/dy).abs();
+        }
+    });
+    out
+}
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R);
-    let q=if sparse{
+    let e=if sparse{
         let needed=phase_rows(&chrom,m,g,3500.0);
         if !needed.iter().any(|&v|v){return v.to_vec()}
-        line_mode(&masked_envelope(y,s,1.254/FS,9.0,&needed),s,2)
-    }else{line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2)};
-    let amp=blur(&magnitudes(&q,fast),s,1.4,6.0,R);
-    let gate:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect();
-    let unit=map(&q,|v|*v/(magnitude(*v,fast)+1e-6));
+        masked_envelope(y,s,1.254/FS,9.0,&needed)
+    }else{envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused)};
+    let (raw_amp,unit)=if fused_analysis{
+        phase_and_unit(&e,s,fast)
+    }else{
+        let q=line_mode(&e,s,2);
+        (magnitudes(&q,fast),map(&q,|v|*v/(magnitude(*v,fast)+1e-6)))
+    };
+    drop(e);
+    let amp=blur(&raw_amp,s,1.4,6.0,R);
+    drop(raw_amp);
+    let gate:Vec<_>=if fused_analysis{weights_rows(&chrom,&amp,m,g,3500.0,8500.0,850.0,2300.0)}else{
+        (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect()
+    };
+    if fused_analysis&&gate.iter().all(|&v|v==0.0){return v.to_vec()}
     let mut corr=vec![0.0;s.len()];
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
         if simd_sos{
@@ -393,7 +457,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch,fast);
@@ -403,7 +467,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -427,14 +491,20 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
         let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
         blur(&magnitudes(&q,fast),s,1.4,6.0,R)
     };
-    let weight:Vec<f64>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
-    let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
-    let edge=if sparse&&weight.iter().all(|&v|v==0.0){vec![1.0;s.len()]}else{
-    let gradient:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|{
+    let weight:Vec<f64>=if fused_analysis{weights_rows(&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0)}else{
+        (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect()
+    };
+    let valid=if fused_analysis{
+        let mut valid=vec![0.0;s.len()];
+        for (r,row) in valid.chunks_mut(s.w).enumerate(){if valid_row(m,r){row.fill(1.0);}}
+        valid
+    }else{(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect()};
+    let edge=if (sparse||fused_analysis)&&weight.iter().all(|&v|v==0.0){vec![1.0;s.len()]}else{
+    let gradient:Vec<_>=if fused_analysis{gradient_rows(&lo,s)}else{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|{
         let r=i/s.w;let x=i%s.w;let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
         let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
         ((lo[r*s.w+h]-lo[r*s.w+l])/(h-l) as f64).abs()+0.55*((lo[b*s.w+x]-lo[t*s.w+x])/(b-t) as f64).abs()
-    }).collect();
+    }).collect()};
     map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)))};
     let es=if fused_v5{
         // Neighbor envelopes are needed even when this field's own
@@ -675,8 +745,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -731,5 +801,36 @@ mod sparse_phase_tests{
             let b=blur(&line_mode_magnitude(&sparse,s,2,true),s,1.4,6.0,R);
             for r in [23,100,309]{assert_eq!(&a[r*s.w..(r+1)*s.w],&b[r*s.w..(r+1)*s.w]);}
         });
+    }
+}
+
+#[cfg(test)]
+mod fused_analysis_tests{
+    use super::*;
+    #[test]
+    fn row_analysis_matches_reference(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let mut m=FieldMeta::default();
+        m.dropouts.field_line.extend([23,120,309]);
+        let ch:Vec<_>=(0..s.len()).map(|i|(i*71%16000) as f64).collect();
+        let amp:Vec<_>=(0..s.len()).map(|i|(i*17%8000) as f64).collect();
+        for (ct,cs,at,as_) in [(3500.0,8500.0,850.0,2300.0),(4200.0,7000.0,1000.0,2200.0)]{
+            let expected:Vec<_>=(0..s.len()).map(|i|gate(&g,&m,i)*((ch[i]-ct)/cs).clamp(0.0,1.0)*((amp[i]-at)/as_).clamp(0.0,1.0)).collect();
+            assert_eq!(expected,weights_rows(&ch,&amp,&m,&g,ct,cs,at,as_));
+        }
+        let e:Vec<_>=ch.iter().zip(&amp).map(|(&a,&b)|C::new(a,b)).collect();
+        let q=line_mode(&e,s,2);
+        for fast in [false,true]{
+            let (a,u)=phase_and_unit(&e,s,fast);
+            assert_eq!(a,magnitudes(&q,fast));
+            assert_eq!(u,map(&q,|v|*v/(magnitude(*v,fast)+1e-6)));
+        }
+        let expected:Vec<_>=(0..s.len()).map(|i|{
+            let r=i/s.w;let x=i%s.w;let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
+            let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
+            ((ch[r*s.w+h]-ch[r*s.w+l])/(h-l) as f64).abs()+0.55*((ch[b*s.w+x]-ch[t*s.w+x])/(b-t) as f64).abs()
+        }).collect();
+        assert_eq!(expected,gradient_rows(&ch,s));
     }
 }
