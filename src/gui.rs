@@ -84,7 +84,7 @@ impl eframe::App for App{
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });
-                ui.separator();ui.label(format!("Backend: CPU (Rayon, {} worker threads)",rayon::current_num_threads()));
+                ui.separator();ui.label("Backend: CPU (isolated processing worker)");
                 if ui.button("Start correction").clicked(){self.start();}
             });
             if ui.add_enabled(busy,egui::Button::new("Cancel")).clicked(){self.stop.store(true,Ordering::Relaxed);self.status="Cancellation requested…".into();}
