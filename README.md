@@ -34,6 +34,8 @@ The corresponding output files are:
 
 Only the luma samples are corrected. Chroma and JSON metadata are copied unchanged. Existing files are not overwritten. Processing can be cancelled.
 
+The CLI and GUI report the same processing, input/output and filter timing diagnostics. The GUI retains the final luma throughput and supports saving the full diagnostic log.
+
 To specify a different output filename, use `--output` or the GUI output file selector.
 
 ## Processing

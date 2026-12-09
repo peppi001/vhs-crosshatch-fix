@@ -1,15 +1,16 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 use vhs_crosshatch_fix::{tbc::{self,Progress}};
-enum Event{Progress(Progress),Finished(Result<PathBuf,String>)}
+use crate::report::{self,GuiThrottle,Reporter};
+enum Event{Progress(Progress,Option<String>),Finished(Result<PathBuf,String>)}
 struct App {
     input:String,output:String,profile:String,
-    status:String,luma:f32,chroma:f32,log:String,
+    status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
@@ -24,8 +25,16 @@ impl App {
             Ok(job)=>job,Err(e)=>{self.status=format!("{e:#}");return;}
         };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
+        self.luma_summary.clear();
+        self.log=format!("CPU worker threads: {}\n",rayon::current_num_threads());
         std::thread::spawn(move||{
-            let result=tbc::run(&job,&stop,|p|{let _=tx.send(Event::Progress(p));}).map_err(|e|format!("{e:#}"));
+            let mut throttle=GuiThrottle::new();
+            let mut reporter=Reporter::new();
+            let result=tbc::run(&job,&stop,|p|{
+                let forward=throttle.should_forward(&p);
+                let line=reporter.observe(&p);
+                if forward||line.is_some(){let _=tx.send(Event::Progress(p,line));}
+            }).map_err(|e|format!("{e:#}"));
             let _=tx.send(Event::Finished(result));
         });
     }
@@ -35,12 +44,28 @@ impl App {
         loop{match rx.try_recv(){Ok(e)=>events.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}
         let mut done=false;
         for e in events{match e{
-            Event::Progress(Progress::Started{geometry,fields})=>{self.status=format!("{:?}: {fields} fields, CPU",geometry.system);self.log.push_str(&format!("{}\n",self.status));},
-            Event::Progress(Progress::Fields{done,total,fields_per_second})=>{self.luma=done as f32/total as f32;self.status=format!("Fields {done}/{total} | {fields_per_second:.2} fields/s | ETA {:.0} s",(total-done) as f64/fields_per_second);},
-            Event::Progress(Progress::LumaProfile{seconds,write_seconds,..})=>{self.log.push_str(&format!("Luma processing: {seconds:.3} s | Encode + write/flush: {write_seconds:.3} s\n"));},
-            Event::Progress(Progress::Chroma{done,total})=>{self.chroma=done as f32/total.max(1) as f32;self.status=format!("Copy chroma: {:.1}%",100.0*self.chroma);},
-            Event::Progress(Progress::Completed{..})=>{},
-            Event::Finished(result)=>{done=true;self.status=match result{Ok(p)=>format!("Completed: {}",p.display()),Err(e)=>e};self.log.push_str(&format!("{}\n",self.status));},
+            Event::Progress(p,line)=>{
+                if let Some(line)=line{self.log.push_str(&line);self.log.push('\n');}
+                match p{
+                    Progress::Started{geometry,fields}=>{self.status=format!("{:?}: {fields} fields, CPU",geometry.system);},
+                    Progress::Fields{done,total,fields_per_second}=>{
+                        self.luma=done as f32/total.max(1) as f32;
+                        self.status=format!("Fields {done}/{total} | {fields_per_second:.2} fields/s | ETA {:.0} s",total.saturating_sub(done) as f64/fields_per_second.max(0.001));
+                    },
+                    Progress::LumaProfile{seconds,timing,..}=>{
+                        self.luma_summary=report::luma_summary(timing.fields,seconds);
+                    },
+                    Progress::Chroma{done,total}=>{self.chroma=done as f32/total.max(1) as f32;self.status=format!("Copy chroma: {:.1}%",100.0*self.chroma);},
+                    Progress::Completed{..}=>{},
+                }
+            },
+            Event::Finished(result)=>{
+                done=true;
+                match result{
+                    Ok(p)=>self.status=format!("Completed: {}",p.display()),
+                    Err(e)=>{self.status=e;self.log.push_str(&format!("Error: {}\n",self.status));}
+                }
+            },
         }}
         if done||disconnected{self.worker=None;if disconnected&&!done{self.status="Worker exited unexpectedly.".into();}}
     }
@@ -48,7 +73,7 @@ impl App {
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
         self.poll();let busy=self.worker.is_some();
-        if busy{ctx.request_repaint_after(Duration::from_millis(100));}
+        if busy{ctx.request_repaint_after(Duration::from_millis(500));}
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.heading("VHS Crosshatch Fix");ui.label(concat!("Version ",env!("CARGO_PKG_VERSION")," • Native Rust CPU"));
             ui.separator();
@@ -67,6 +92,7 @@ impl eframe::App for App{
             });
             if ui.add_enabled(busy,egui::Button::new("Cancel")).clicked(){self.stop.store(true,Ordering::Relaxed);self.status="Cancellation requested…".into();}
             ui.separator();ui.label("Luma correction");ui.add(egui::ProgressBar::new(self.luma).show_percentage());
+            if !self.luma_summary.is_empty(){ui.label(&self.luma_summary);}
             ui.label("Chroma copy");ui.add(egui::ProgressBar::new(self.chroma).show_percentage());ui.label(&self.status);
             ui.separator();egui::ScrollArea::vertical().show(ui,|ui|{ui.monospace(&self.log);});
             if ui.button("Save log…").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("crosshatch.log").save_file(){if let Err(e)=std::fs::write(p,&self.log){self.status=format!("Save log: {e}");}}}
