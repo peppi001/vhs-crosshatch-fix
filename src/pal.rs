@@ -150,12 +150,12 @@ fn v4_harmonic_simd(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usiz
             });
     }
 }
-fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool,fast:bool)->Vec<u16>{
+fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool,fast:bool,packed_notch:bool)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
     let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
     let a=crop(y,0.0);let ch=crop(c,32767.0);
     let amp=blur(&hilbert_mag(&ch,s,fast),s,1.2,9.0,R);
-    let q=if half_notch{pal_notch_half(&a,s,FS)}else{pal_notch(&a,s,FS)};
+    let q=if packed_notch{pal_notch_packed(&a,s,FS)}else if half_notch{pal_notch_half(&a,s,FS)}else{pal_notch(&a,s,FS)};
     let mut out=y.to_vec();
     out.par_chunks_mut(g.width).with_min_len(parallel_min_len()).enumerate().skip(24).take(s.h).for_each(|(r,row)|{
         let yy=r-24;
@@ -472,10 +472,10 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool,packed_notch:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
-    let z2=v2(y,c,g,half_notch,fast);
+    let z2=v2(y,c,g,half_notch,fast,packed_notch);
     let v2_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let chrom=if shared_chroma{Some(chroma_v4(c,s,fused,fast))}else{None};
@@ -765,8 +765,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -867,8 +867,8 @@ mod shared_analysis_tests{
         let mut m=FieldMeta::default();
         m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false);
             assert_eq!(a.z,b.z);
             let t=a.temporal.as_ref().unwrap();let u=b.temporal.as_ref().unwrap();
             assert_eq!(t.lo,u.lo);assert_eq!(t.valid,u.valid);assert_eq!(t.es,u.es);
@@ -902,8 +902,8 @@ mod shared_chroma_tests{
             let b=v3_rows(&y,&half,&g,true);
             assert_eq!(a,b);
             for r in [0,21,285,312]{assert_eq!(&a[r*s.w..(r+1)*s.w],&y[r*s.w..(r+1)*s.w]);}
-            let p=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false);
-            let q=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,true);
+            let p=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false);
+            let q=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,true,false);
             assert_eq!(p.temporal.as_ref().unwrap().ch,chrom);
             assert_eq!(q.temporal.as_ref().unwrap().ch,chrom);
             assert_eq!(p.temporal.as_ref().unwrap().valid,q.temporal.as_ref().unwrap().valid);

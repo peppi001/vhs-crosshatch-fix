@@ -660,7 +660,9 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
 // horizontal frequencies are needed. Invert the vertical transform first,
 // then reconstruct each real row's Hermitian spectrum. This is equivalent
 // in exact arithmetic, but changes floating-point evaluation order.
-pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
+pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{pal_notch_half_impl(a,s,fs,false)}
+pub(crate) fn pal_notch_packed(a:&[f64],s:Shape,fs:f64)->Vec<f64>{pal_notch_half_impl(a,s,fs,true)}
+fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
     let half=p.w/2+1;
@@ -672,6 +674,35 @@ pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     });
     let x_indices:Vec<_>=(0..p.w).map(|x|index(x as isize-96,s.w,Boundary::Mirror)).collect();
     let mut spectrum=vec![C::default();hs.len()];
+    if packed{
+        // Pack two independent real rows into a complex FFT. Recover
+        // their positive-frequency spectra via conjugate symmetry.
+        spectrum.par_chunks_mut(2*half).with_min_len(parallel_min_len()).enumerate()
+            .for_each_init(||(vec![C::default();p.w],vec![C::default();rf.get_inplace_scratch_len()]),|(row,scratch),(pair,dst)|{
+                let y=pair*2;
+                let sy=index(y as isize-24,s.h,Boundary::Mirror);
+                let first=&a[sy*s.w..(sy+1)*s.w];
+                let (da,db)=dst.split_at_mut(half);
+                if db.is_empty(){
+                    for (v,&x) in row.iter_mut().zip(&x_indices){*v=C::new(first[x],0.0);}
+                    rf.process_with_scratch(row,scratch);
+                    da.copy_from_slice(&row[..half]);
+                    return;
+                }
+                let sy=index(y as isize+1-24,s.h,Boundary::Mirror);
+                // The input slice for the second row comes from the full
+                // source, not the first row's slice.
+                let b=&a[sy*s.w..(sy+1)*s.w];
+                for (v,&x) in row.iter_mut().zip(&x_indices){*v=C::new(first[x],b[x]);}
+                rf.process_with_scratch(row,scratch);
+                for k in 0..half{
+                    let z=row[k];let q=row[(p.w-k)%p.w].conj();
+                    da[k]=(z+q)*0.5;
+                    let d=(z-q)*0.5;
+                    db[k]=C::new(d.im,-d.re);
+                }
+            });
+    }else{
     spectrum.par_chunks_mut(half).with_min_len(parallel_min_len()).enumerate()
         .for_each_init(||(vec![C::default();p.w],vec![C::default();rf.get_inplace_scratch_len()]),|(row,scratch),(y,dst)|{
             let sy=index(y as isize-24,s.h,Boundary::Mirror);
@@ -680,6 +711,7 @@ pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
             rf.process_with_scratch(row,scratch);
             dst.copy_from_slice(&row[..half]);
         });
+    }
     let mut columns=transpose(&spectrum,hs);
     drop(spectrum);
     let mask=pal_notch_mask(p,fs);
@@ -694,6 +726,29 @@ pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     drop(columns);
     let mut out=vec![0.0;s.len()];
     // Only the unpadded output rows need the final horizontal inverse.
+    if packed{
+        // Recombine two Hermitian spectra as A + iB, then recover the
+        // two real spatial rows from one inverse transform.
+        out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len()).enumerate()
+            .for_each_init(||(vec![C::default();p.w],vec![C::default();ri.get_inplace_scratch_len()]),|(row,scratch),(pair,dst)|{
+                let y=2*pair+24;
+                let a=&spectrum[y*half..(y+1)*half];
+                let (da,db)=dst.split_at_mut(s.w);
+                let b=if db.is_empty(){None}else{Some(&spectrum[(y+1)*half..(y+2)*half])};
+                let bin=|src:&[C],k:usize|{
+                    if k==0||(p.w%2==0&&k==p.w/2){C::new(src[k].re,0.0)}
+                    else if k<half{src[k]}else{src[p.w-k].conj()}
+                };
+                for (k,v) in row.iter_mut().enumerate(){
+                    let a=bin(a,k);
+                    let b=b.map_or(C::default(),|b|bin(b,k));
+                    *v=C::new(a.re-b.im,a.im+b.re);
+                }
+                ri.process_with_scratch(row,scratch);
+                for (v,z) in da.iter_mut().zip(&row[96..96+s.w]){*v=z.re/p.len() as f64;}
+                for (v,z) in db.iter_mut().zip(&row[96..96+s.w]){*v=z.im/p.len() as f64;}
+            });
+    }else{
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
         .for_each_init(||(vec![C::default();p.w],vec![C::default();ri.get_inplace_scratch_len()]),|(row,scratch),(y,dst)|{
             let src=&spectrum[(y+24)*half..(y+25)*half];
@@ -704,6 +759,7 @@ pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
             ri.process_with_scratch(row,scratch);
             for (v,z) in dst.iter_mut().zip(&row[96..96+s.w]){*v=z.re/p.len() as f64;}
         });
+    }
     out
 }
 
@@ -720,6 +776,9 @@ mod pal_half_notch_tests{
             let actual=pal_notch_half(&a,s,17.734375);
             let max=reference.iter().zip(&actual).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
             assert!(max<1e-6,"Half spectrum error: {max}");
+            let packed=pal_notch_packed(&a,s,17.734375);
+            let max=actual.iter().zip(&packed).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
+            assert!(max<1e-6,"Packed spectrum error: {max}");
             assert!(reference.iter().any(|v|v.abs()>1.0));
         }
     }
