@@ -12,7 +12,6 @@ thread_local! {
     static PAL_FFT_PLANNER: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
     static PAL_NOTCH_MASKS: RefCell<HashMap<(usize,usize,u64),Arc<Vec<f64>>>> = RefCell::new(HashMap::new());
     static FFT_GAUSSIAN: Cell<bool> = const { Cell::new(false) };
-    static SYMMETRIC_FIR: Cell<bool> = const { Cell::new(false) };
     static GAUSSIAN_PLANS: RefCell<HashMap<(usize,u64),Arc<GaussianFftPlan>>> = RefCell::new(HashMap::new());
 }
 // Disable splitting of indexed Rayon primitives when a field itself is a
@@ -39,15 +38,6 @@ pub(crate) fn with_fft_gaussian<T>(enabled:bool,f:impl FnOnce()->T)->T{
     })
 }
 
-pub(crate) fn with_symmetric_fir<T>(enabled:bool,f:impl FnOnce()->T)->T{
-    SYMMETRIC_FIR.with(|flag|{
-        struct Reset<'a>(&'a Cell<bool>,bool);
-        impl Drop for Reset<'_>{fn drop(&mut self){self.0.set(self.1);}}
-        let _reset=Reset(flag,flag.replace(enabled));
-        f()
-    })
-}
-
 #[derive(Clone, Copy)]
 pub struct Shape { pub h: usize, pub w: usize }
 impl Shape {
@@ -66,9 +56,6 @@ pub fn index(i: isize, n: usize, b: Boundary) -> usize {
     }
 }
 pub fn map<T: Sync, U: Send>(a: &[T], f: impl Fn(&T)->U + Sync + Send) -> Vec<U> { a.par_iter().with_min_len(parallel_min_len()).map(f).collect() }
-pub fn zip<T: Sync,U: Sync,V: Send>(a:&[T], b:&[U], f:impl Fn(&T,&U)->V+Sync+Send)->Vec<V> {
-    a.par_iter().with_min_len(parallel_min_len()).zip(b).map(|(x,y)|f(x,y)).collect()
-}
 pub fn transpose<T: Copy+Send+Sync>(a:&[T], s:Shape)->Vec<T> {
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(i%s.h)*s.w+i/s.h]).collect()
 }
@@ -161,73 +148,6 @@ fn convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
     }
     scalar_convolve(src,dst,offsets,weights);
 }
-// Exploit the symmetry of the exact Gaussian coefficients. Pair addition
-// and fused multiply-add change rounding order, so this is opt-in.
-#[cfg(target_arch="x86_64")]
-#[target_feature(enable="avx,fma")]
-unsafe fn symmetric_avx(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
-    use std::arch::x86_64::*;
-    let n=dst.len();
-    let r=weights.len()/2;
-    let mut x=0;
-    while n-x>=16{
-        let mut a=_mm256_setzero_pd();
-        let mut b=_mm256_setzero_pd();
-        let mut c=_mm256_setzero_pd();
-        let mut d=_mm256_setzero_pd();
-        for j in 0..r{
-            let p=src.as_ptr().add(offsets[j]+x);
-            let q=src.as_ptr().add(offsets[2*r-j]+x);
-            let k=_mm256_set1_pd(weights[j]);
-            a=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p),_mm256_loadu_pd(q)),k,a);
-            b=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(4)),_mm256_loadu_pd(q.add(4))),k,b);
-            c=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(8)),_mm256_loadu_pd(q.add(8))),k,c);
-            d=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(12)),_mm256_loadu_pd(q.add(12))),k,d);
-        }
-        let p=src.as_ptr().add(offsets[r]+x);
-        let k=_mm256_set1_pd(weights[r]);
-        a=_mm256_fmadd_pd(_mm256_loadu_pd(p),k,a);
-        b=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(4)),k,b);
-        c=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(8)),k,c);
-        d=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(12)),k,d);
-        let q=dst.as_mut_ptr().add(x);
-        _mm256_storeu_pd(q,a);_mm256_storeu_pd(q.add(4),b);
-        _mm256_storeu_pd(q.add(8),c);_mm256_storeu_pd(q.add(12),d);
-        x+=16;
-    }
-    while n-x>=4{
-        let mut a=_mm256_setzero_pd();
-        for j in 0..r{
-            let p=_mm256_loadu_pd(src.as_ptr().add(offsets[j]+x));
-            let q=_mm256_loadu_pd(src.as_ptr().add(offsets[2*r-j]+x));
-            a=_mm256_fmadd_pd(_mm256_add_pd(p,q),_mm256_set1_pd(weights[j]),a);
-        }
-        a=_mm256_fmadd_pd(_mm256_loadu_pd(src.as_ptr().add(offsets[r]+x)),_mm256_set1_pd(weights[r]),a);
-        _mm256_storeu_pd(dst.as_mut_ptr().add(x),a);
-        x+=4;
-    }
-    for i in x..n{
-        let mut v=0.0;
-        for j in 0..r{
-            v=(src[offsets[j]+i]+src[offsets[2*r-j]+i]).mul_add(weights[j],v);
-        }
-        dst[i]=src[offsets[r]+i].mul_add(weights[r],v);
-    }
-}
-fn gaussian_convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64],symmetric:bool){
-    #[cfg(target_arch="x86_64")]
-    if symmetric && std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma"){
-        assert_eq!(offsets.len(),weights.len());
-        assert!(weights.len()%2==1);
-        assert!(dst.len()<=src.len() && offsets.iter().all(|&o|o<=src.len()-dst.len()));
-        // The caller has checked coefficient symmetry. All SIMD accesses
-        // are within the source and destination bounds checked above.
-        unsafe{symmetric_avx(src,dst,offsets,weights);}
-        return;
-    }
-    let _=symmetric;
-    convolve(src,dst,offsets,weights);
-}
 // Frequency-domain evaluation of the same finite, normalized Gaussian FIR.
 // The padded row contains all samples needed by the valid central outputs.
 // Circular convolution cannot wrap into that central interval.
@@ -300,13 +220,12 @@ fn gaussian_fft<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,b:Boundary,weights:&[
 // forward FFT of the unmodulated row. For interior samples,
  // G*(x*c) = c*(x*(G*c_offset)); the reflected modulation at the
  // boundaries is evaluated directly using the original carrier.
-pub(crate) type DualEnvelopePlan=MultiEnvelopePlan<2>;
 pub(crate) struct MultiEnvelopePlan<const B:usize>{
     width:usize,n:usize,forward:Arc<dyn Fft<f64>>,inverse:Arc<dyn Fft<f64>>,
     kernels:[Vec<C>;B],weights:[Vec<f64>;B],carriers:[Vec<C>;B],scratch_len:usize,
     left_tail:[Vec<f64>;B],right_tail:[Vec<f64>;B],
 }
-pub(crate) struct DualEnvelopeScratch{spectrum:Vec<C>,work:Vec<C>,fft:Vec<C>}
+pub(crate) struct MultiEnvelopeScratch{spectrum:Vec<C>,work:Vec<C>,fft:Vec<C>}
 impl<const B:usize> MultiEnvelopePlan<B>{
     pub(crate) fn new(width:usize,bands:[(f64,f64);B])->Self{
         let weights=bands.map(|(_,sigma)|{
@@ -338,10 +257,10 @@ impl<const B:usize> MultiEnvelopePlan<B>{
         let right_tail=std::array::from_fn(|b|{let r=weights[b].len()/2;(0..r).map(|x|weights[b][r+x+1..].iter().sum()).collect()});
         Self{width,n,forward,inverse,kernels,weights,carriers,scratch_len,left_tail,right_tail}
     }
-    pub(crate) fn scratch(&self)->DualEnvelopeScratch{
-        DualEnvelopeScratch{spectrum:vec![C::default();self.n],work:vec![C::default();self.n],fft:vec![C::default();self.scratch_len]}
+    pub(crate) fn scratch(&self)->MultiEnvelopeScratch{
+        MultiEnvelopeScratch{spectrum:vec![C::default();self.n],work:vec![C::default();self.n],fft:vec![C::default();self.scratch_len]}
     }
-    pub(crate) fn forward_row(&self,row:&[f64],s:&mut DualEnvelopeScratch){
+    pub(crate) fn forward_row(&self,row:&[f64],s:&mut MultiEnvelopeScratch){
         assert_eq!(row.len(),self.width);
         for (z,&v) in s.spectrum[..self.width].iter_mut().zip(row){*z=C::new(v,0.0);}
         s.spectrum[self.width..].fill(C::default());
@@ -351,7 +270,7 @@ impl<const B:usize> MultiEnvelopePlan<B>{
     // the in-range contribution; missing taps multiply the constant
     // complex endpoint. Precomputed sums avoid a direct FIR at edges.
     // Return the unscaled Gaussian result, as ComplexRowFilter::apply.
-    pub(crate) fn nearest_band(&self,band:usize,row:&[f64],dst:&mut[C],x0:usize,x1:usize,s:&mut DualEnvelopeScratch){
+    pub(crate) fn nearest_band(&self,band:usize,row:&[f64],dst:&mut[C],x0:usize,x1:usize,s:&mut MultiEnvelopeScratch){
         assert_eq!(row.len(),self.width);assert_eq!(dst.len(),self.width);
         assert!(band<B&&x0<=x1&&x1<=self.width);
         for ((v,&x),&k) in s.work.iter_mut().zip(&s.spectrum).zip(&self.kernels[band]){*v=x*k;}
@@ -363,37 +282,6 @@ impl<const B:usize> MultiEnvelopePlan<B>{
             if let Some(&w)=self.left_tail[band].get(x){v+=left*w;}
             if let Some(&w)=self.right_tail[band].get(self.width-1-x){v+=right*w;}
             dst[x]=v;
-        }
-    }
-}
-impl MultiEnvelopePlan<2>{
-    pub(crate) fn apply(&self,row:&[f64],a:&mut[C],b:&mut[C],x0:usize,x1:usize,s:&mut DualEnvelopeScratch){
-        assert_eq!(row.len(),self.width);
-        assert_eq!(a.len(),self.width);assert_eq!(b.len(),self.width);
-        assert!(x0<=x1&&x1<=self.width);
-        for (z,&v) in s.spectrum[..self.width].iter_mut().zip(row){*z=C::new(v,0.0);}
-        s.spectrum[self.width..].fill(C::default());
-        self.forward.process_with_scratch(&mut s.spectrum,&mut s.fft);
-        for (band,dst) in [a,b].into_iter().enumerate(){
-            for ((v,&x),&k) in s.work.iter_mut().zip(&s.spectrum).zip(&self.kernels[band]){*v=x*k;}
-            self.inverse.process_with_scratch(&mut s.work,&mut s.fft);
-            let weights=&self.weights[band];
-            let r=weights.len()/2;
-            let carr=&self.carriers[band];
-            for x in x0..x1{
-                if x>=r&&x+r<self.width{
-                    dst[x]=(s.work[x]*carr[x])*2.0;
-                }else{
-                    // The original Gaussian reflects the modulated row,
-                    // not the unmodulated signal. Preserve that distinction.
-                    let mut sum=C::default();
-                    for (i,&w) in weights.iter().enumerate(){
-                        let j=index(x as isize+i as isize-r as isize,self.width,Boundary::Reflect);
-                        sum+=(carr[j]*row[j])*w;
-                    }
-                    dst[x]=sum*2.0;
-                }
-            }
         }
     }
 }
@@ -508,7 +396,7 @@ pub(crate) struct ComplexRowFilter {
     width:usize,radius:usize,weights:Vec<f64>,offsets:Vec<usize>,
     left:Vec<usize>,right:Vec<usize>,plan:Option<Arc<GaussianFftPlan>>,
 }
-pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>,real:Vec<f64>}
+pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>}
 impl ComplexRowFilter {
     pub(crate) fn new(width:usize,sigma:f64,b:Boundary)->Self{
         Self::new_impl(width,sigma,b,false)
@@ -532,32 +420,7 @@ impl ComplexRowFilter {
     pub(crate) fn scratch(&self)->ComplexRowScratch{
         let n=self.plan.as_ref().map_or(self.width+2*self.radius,|p|p.n);
         let fft=self.plan.as_ref().map_or(0,|p|p.scratch_len);
-        ComplexRowScratch{buf:vec![C::default();n],fft:vec![C::default();fft],real:Vec::new()}
-    }
-    // Real u16 input uses the same horizontal Gaussian as gaussian(real()).
-    // Reuse the FFT plan and scratch, without a full-field conversion.
-    pub(crate) fn apply_real<T:Copy+Into<f64>>(&self,row:&[T],dst:&mut[f64],scratch:&mut ComplexRowScratch){
-        let w=self.width;let r=self.radius;
-        assert_eq!(row.len(),w);assert_eq!(dst.len(),w);
-        if let Some(p)=&self.plan{
-            let buf=&mut scratch.buf;
-            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=C::new(v.into(),0.0);}
-            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=C::new(row[i].into(),0.0);}
-            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=C::new(row[i].into(),0.0);}
-            buf[w+2*r..].fill(C::default());
-            p.forward.process_with_scratch(buf,&mut scratch.fft);
-            for (v,&k) in buf.iter_mut().zip(&p.kernel){*v*=k;}
-            p.inverse.process_with_scratch(buf,&mut scratch.fft);
-            for (d,v) in dst.iter_mut().zip(&buf[r..r+w]){*d=v.re;}
-        }else{
-            let buf=&mut scratch.real;
-            buf.resize(w+2*r,0.0);
-            for (d,&v) in buf[r..r+w].iter_mut().zip(row){*d=v.into();}
-            for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=row[i].into();}
-            for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=row[i].into();}
-            let offsets:Vec<_>=(0..self.weights.len()).collect();
-            gaussian_convolve(buf,dst,&offsets,&self.weights,false);
-        }
+        ComplexRowScratch{buf:vec![C::default();n],fft:vec![C::default();fft]}
     }
     pub(crate) fn apply(&self,row:&[C],dst:&mut[C],scratch:&mut ComplexRowScratch){
         let w=self.width;let r=self.radius;
@@ -573,7 +436,7 @@ impl ComplexRowFilter {
             p.inverse.process_with_scratch(buf,&mut scratch.fft);
             dst.copy_from_slice(&buf[r..r+w]);
         }else{
-            gaussian_convolve(C::lanes(buf),C::lanes_mut(dst),&self.offsets,&self.weights,false);
+            convolve(C::lanes(buf),C::lanes_mut(dst),&self.offsets,&self.weights);
         }
     }
 }
@@ -586,7 +449,6 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
     if !vertical && sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
         return gaussian_fft(a,s,sigma,b,&weights);
     }
-    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
     let r=radius as usize;
     let mut out=vec![T::default();s.len()];
     if vertical {
@@ -595,7 +457,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
         let offsets:Vec<Vec<usize>>=(0..s.h).map(|y|(-radius..=radius).map(|j|index(y as isize+j,s.h,b)*s.w*T::LANES).collect()).collect();
         let src=T::lanes(a);
         out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(offsets.par_iter().with_min_len(parallel_min_len())).for_each(|(dst,offsets)|{
-            gaussian_convolve(src,T::lanes_mut(dst),offsets,&weights,symmetric);
+            convolve(src,T::lanes_mut(dst),offsets,&weights);
         });
     }else{
         // Pad each row once, then use the same SIMD kernel for every output
@@ -609,7 +471,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
                 for (d,&i) in padded[..r].iter_mut().zip(&left){*d=row[i];}
                 padded[r..r+s.w].copy_from_slice(row);
                 for (d,&i) in padded[r+s.w..].iter_mut().zip(&right){*d=row[i];}
-                gaussian_convolve(T::lanes(padded),T::lanes_mut(dst),&offsets,&weights,symmetric);
+                convolve(T::lanes(padded),T::lanes_mut(dst),&offsets,&weights);
             });
     }
     out
@@ -660,10 +522,10 @@ pub(crate) fn pal_similarity_rows(
             offsets[j]=slot*width;
         }
         // Identical left-to-right tap order to the reference direct FIR.
-        gaussian_convolve(&ring_y,&mut vy,&offsets,&wy,false);
-        gaussian_convolve(&ring_c,&mut vc,&offsets,&wy,false);
-        gaussian_convolve(&vy,&mut hy,&horizontal,&wx,false);
-        gaussian_convolve(&vc,&mut hc,&horizontal,&wx,false);
+        convolve(&ring_y,&mut vy,&offsets,&wy);
+        convolve(&ring_c,&mut vc,&offsets,&wy);
+        convolve(&vy,&mut hy,&horizontal,&wx);
+        convolve(&vc,&mut hc,&horizontal,&wx);
         for (x,v) in out[ar].iter_mut().enumerate(){
             *v=(-(hy[x]/scale).powi(2)-(hc[x]/3000.0).powi(2)).exp();
         }
@@ -721,7 +583,6 @@ pub fn env_fused(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
     let left:Vec<_>=(-radius..0).map(|j|index(j,s.w,b)).collect();
     let right:Vec<_>=(0..radius).map(|j|index(s.w as isize+j,s.w,b)).collect();
     let mut out=vec![C::default();s.len()];
-    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
     if sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
         let plan=gaussian_fft_plan(s.w,sigma,&weights);
         out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w))
@@ -742,7 +603,7 @@ pub fn env_fused(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
                 for ((d,&v),&phase) in buf[r..r+s.w].iter_mut().zip(row).zip(c){*d=phase*v;}
                 for (j,&i) in left.iter().enumerate(){buf[j]=buf[r+i];}
                 for (j,&i) in right.iter().enumerate(){buf[r+s.w+j]=buf[r+i];}
-                gaussian_convolve(C::lanes(buf),C::lanes_mut(dst),&offsets,&weights,symmetric);
+                convolve(C::lanes(buf),C::lanes_mut(dst),&offsets,&weights);
                 for v in dst{*v=*v*2.0;}
             });
     }
@@ -759,7 +620,6 @@ pub fn project_fused(a:&[C],s:Shape,mode:f64)->Vec<C>{
     let taps=(2*radius+1) as usize;
     let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
     let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
-    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
     let rot=carrier(s.h,mode);
     let mut out=vec![C::default();s.len()];
     // Blocks allow intra-field parallelism without sharing mutable scratch.
@@ -781,18 +641,14 @@ pub fn project_fused(a:&[C],s:Shape,mode:f64)->Vec<C>{
                     }
                     offsets[j]=slot*s.w*2;
                 }
-                gaussian_convolve(C::lanes(ring),C::lanes_mut(row),offsets,&weights,symmetric);
+                convolve(C::lanes(ring),C::lanes_mut(row),offsets,&weights);
                 let phase=rot[y].conj();
                 for v in row{*v=*v*phase;}
             }
         });
     out
 }
-pub fn mag(a:&[C])->Vec<f64>{map(a,|v|v.norm())}
-pub fn highpass(a:&[f64],s:Shape,sigma:f64)->Vec<f64>{zip(a,&gaussian(a,s,sigma,false,Boundary::Reflect),|x,y|x-y)}
-pub fn line_mode(a:&[C],s:Shape,lag:usize)->Vec<C>{
-    a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,&v)|{let r=i/s.w;let x=i%s.w;(v*2.0-a[((r+lag)%s.h)*s.w+x]-a[((r+s.h-lag)%s.h)*s.w+x])*0.25}).collect()
-}
+#[cfg(test)]
 pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     let rot=carrier(s.h,mode);
     let mut modulated=vec![C::default();s.len()];
@@ -807,24 +663,7 @@ pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     });
     out
 }
-pub fn hilbert_mag(a:&[f64],s:Shape,fast:bool)->Vec<f64>{
-    let (forward,inverse)=PAL_FFT_PLANNER.with(|p|{
-        let mut p=p.borrow_mut();
-        (p.plan_fft_forward(s.w),p.plan_fft_inverse(s.w))
-    });
-    let scratch_len=forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
-    let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len()))
-        .for_each_init(||(vec![C::default();s.w],vec![C::default();scratch_len]),|(v,scratch),(dst,row)|{
-        for (d,&x) in v.iter_mut().zip(row){*d=C::new(x,0.0);}
-        forward.process_with_scratch(v,scratch);
-        for (i,x) in v.iter_mut().enumerate(){
-            if i==0 || (s.w%2==0 && i==s.w/2) {} else if i<=(s.w-1)/2 {*x*=2.0} else {*x=C::default()}
-        }
-        inverse.process_with_scratch(v,scratch);
-        for (d,x) in dst.iter_mut().zip(v.iter()){*d=if fast{x.norm_sqr().sqrt()}else{x.norm()}/s.w as f64;}
-    });out
-}
+#[cfg(test)]
 fn fft2(a:&mut [C],s:Shape,inverse:bool){
     let (row,col)=PAL_FFT_PLANNER.with(|p|{
         let mut p=p.borrow_mut();
@@ -858,6 +697,7 @@ fn pal_notch_mask(p:Shape,fs:f64)->Arc<Vec<f64>>{
         mask
     })
 }
+#[cfg(test)]
 pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     let p=Shape{h:s.h+48,w:s.w+192};
     let mut v:Vec<_>=(0..p.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i| {
@@ -874,9 +714,7 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
 // horizontal frequencies are needed. Invert the vertical transform first,
 // then reconstruct each real row's Hermitian spectrum. This is equivalent
 // in exact arithmetic, but changes floating-point evaluation order.
-pub(crate) fn pal_notch_half(a:&[f64],s:Shape,fs:f64)->Vec<f64>{pal_notch_half_impl(a,s,fs,false)}
-pub(crate) fn pal_notch_packed(a:&[f64],s:Shape,fs:f64)->Vec<f64>{pal_notch_half_impl(a,s,fs,true)}
-fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
+pub(crate) fn pal_notch_packed(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
     let half=p.w/2+1;
@@ -888,7 +726,7 @@ fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
     });
     let x_indices:Vec<_>=(0..p.w).map(|x|index(x as isize-96,s.w,Boundary::Mirror)).collect();
     let mut spectrum=vec![C::default();hs.len()];
-    if packed{
+    {
         // Pack two independent real rows into a complex FFT. Recover
         // their positive-frequency spectra via conjugate symmetry.
         spectrum.par_chunks_mut(2*half).with_min_len(parallel_min_len()).enumerate()
@@ -916,15 +754,6 @@ fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
                     db[k]=C::new(d.im,-d.re);
                 }
             });
-    }else{
-    spectrum.par_chunks_mut(half).with_min_len(parallel_min_len()).enumerate()
-        .for_each_init(||(vec![C::default();p.w],vec![C::default();rf.get_inplace_scratch_len()]),|(row,scratch),(y,dst)|{
-            let sy=index(y as isize-24,s.h,Boundary::Mirror);
-            let input=&a[sy*s.w..(sy+1)*s.w];
-            for (v,&x) in row.iter_mut().zip(&x_indices){*v=C::new(input[x],0.0);}
-            rf.process_with_scratch(row,scratch);
-            dst.copy_from_slice(&row[..half]);
-        });
     }
     let mut columns=transpose(&spectrum,hs);
     drop(spectrum);
@@ -940,7 +769,7 @@ fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
     drop(columns);
     let mut out=vec![0.0;s.len()];
     // Only the unpadded output rows need the final horizontal inverse.
-    if packed{
+    {
         // Recombine two Hermitian spectra as A + iB, then recover the
         // two real spatial rows from one inverse transform.
         out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len()).enumerate()
@@ -962,36 +791,22 @@ fn pal_notch_half_impl(a:&[f64],s:Shape,fs:f64,packed:bool)->Vec<f64>{
                 for (v,z) in da.iter_mut().zip(&row[96..96+s.w]){*v=z.re/p.len() as f64;}
                 for (v,z) in db.iter_mut().zip(&row[96..96+s.w]){*v=z.im/p.len() as f64;}
             });
-    }else{
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
-        .for_each_init(||(vec![C::default();p.w],vec![C::default();ri.get_inplace_scratch_len()]),|(row,scratch),(y,dst)|{
-            let src=&spectrum[(y+24)*half..(y+25)*half];
-            row[..half].copy_from_slice(src);
-            row[0].im=0.0;
-            if p.w%2==0{row[p.w/2].im=0.0;}
-            for x in half..p.w{row[x]=src[p.w-x].conj();}
-            ri.process_with_scratch(row,scratch);
-            for (v,z) in dst.iter_mut().zip(&row[96..96+s.w]){*v=z.re/p.len() as f64;}
-        });
     }
     out
 }
 
 #[cfg(test)]
-mod pal_half_notch_tests{
+mod packed_notch_tests{
     use super::*;
     #[test]
-    fn half_spectrum_matches_full_notch(){
+    fn packed_spectrum_matches_full_notch(){
         for s in [Shape{h:11,w:31},Shape{h:12,w:32},Shape{h:286,w:922}]{
             let a:Vec<f64>=(0..s.len()).map(|i|
                 30000.0+350.0*(i as f64*0.41).sin()+(i*71%1000) as f64
             ).collect();
             let reference=pal_notch(&a,s,17.734375);
-            let actual=pal_notch_half(&a,s,17.734375);
-            let max=reference.iter().zip(&actual).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
-            assert!(max<1e-6,"Half spectrum error: {max}");
             let packed=pal_notch_packed(&a,s,17.734375);
-            let max=actual.iter().zip(&packed).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
+            let max=reference.iter().zip(&packed).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
             assert!(max<1e-6,"Packed spectrum error: {max}");
             assert!(reference.iter().any(|v|v.abs()>1.0));
         }
@@ -1053,8 +868,7 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
             let a:Vec<_>=(0..s.len()).map(|i|(i*7919%65536) as f64-32768.0).collect();
             let carr=carrier(s.w,40.0/s.w as f64);
             for fft in [false,true]{
-                for symmetric in [false,true]{
-                    with_fft_gaussian(fft,||with_symmetric_fir(symmetric,||{
+                with_fft_gaussian(fft,||{
                         for sigma in [0.65,6.0,11.0,12.0]{
                             for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
                                 let expected=env(&a,&carr,s,sigma,b);
@@ -1065,29 +879,9 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                                 }
                             }
                         }
-                    }));
-                }
+                });
             }
         }
-    }
-    #[test] fn symmetric_fir_matches_direct(){
-        for s in [Shape{h:9,w:7},Shape{h:23,w:173},Shape{h:23,w:910}]{
-            let a:Vec<_>=(0..s.len()).map(|i|(i*7919%65536) as f64-32768.0).collect();
-            let c:Vec<_>=a.iter().enumerate().map(|(i,&v)|C::new(v,a[(i*7+1)%a.len()])).collect();
-            for sigma in [0.65,2.2,6.0,11.0,14.0,17.0]{
-                for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
-                    for vertical in [false,true]{
-                        let expected=gaussian(&a,s,sigma,vertical,b);
-                        let actual=with_symmetric_fir(true,||gaussian(&a,s,sigma,vertical,b));
-                        assert!(expected.iter().zip(actual).all(|(a,b)|(a-b).abs()<1e-8));
-                        let expected=gaussian(&c,s,sigma,vertical,b);
-                        let actual=with_symmetric_fir(true,||gaussian(&c,s,sigma,vertical,b));
-                        assert!(expected.iter().zip(actual).all(|(a,b)|(*a-b).norm()<1e-8));
-                    }
-                }
-            }
-        }
-        assert!(!SYMMETRIC_FIR.with(Cell::get));
     }
     #[test] fn fft_gaussian_matches_fir(){
         for s in [Shape{h:3,w:128},Shape{h:5,w:910},Shape{h:3,w:1135}]{
