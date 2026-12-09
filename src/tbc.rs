@@ -187,12 +187,40 @@ fn record_pal(timing:&mut IoTiming,p:&Prepared,finish_seconds:f64){
 // Read and prepare a contiguous range in bounded chunks. The returned
 // fields are not published to the current batch's immutable cache until
 // its finish tasks have completed.
-fn prepare_pal_until(engine:&Corrector,reader:&mut BatchReader,fields:&[FieldMeta],needed:usize,parallel:usize,stop:&AtomicBool)->Result<(Vec<(usize,Prepared)>,f64)>{
+// The prefetch reader owns only raw samples, not prepared DSP fields.
+// Its receive path validates the same batch boundaries as synchronous I/O.
+enum PalSource {
+    Direct(BatchReader),
+    Prefetch{rx:mpsc::Receiver<RawBatch>,resume:Option<mpsc::Sender<()>>},
+}
+struct PalInput {next:usize,source:PalSource}
+impl PalInput{
+    fn begin_measured(&mut self)->Result<()>{
+        if let PalSource::Prefetch{resume,..}=&mut self.source{
+            if let Some(tx)=resume.take(){tx.send(()).context("PAL reader stopped before measured range")?;}
+        }
+        Ok(())
+    }
+    fn read(&mut self,count:usize,stop:&AtomicBool)->Result<RawBatch>{
+        cancelled(stop)?;
+        let batch=match &mut self.source{
+            PalSource::Direct(reader)=>reader.read(count,stop)?,
+            PalSource::Prefetch{rx,..}=>rx.recv().context("PAL input reader stopped before completing range")?,
+        };
+        ensure!(batch.start==self.next&&batch.fields.len()==count,"PAL input batches out of order");
+        self.next+=count;
+        Ok(batch)
+    }
+}
+fn prepare_pal_until(engine:&Corrector,reader:&mut PalInput,fields:&[FieldMeta],needed:usize,parallel:usize,stop:&AtomicBool)->Result<(Vec<(usize,Prepared)>,f64,f64)>{
     let mut prepared=Vec::new();
     let mut read_seconds=0.0;
+    let mut wait_seconds=0.0;
     while reader.next<needed{
         let count=parallel.min(needed-reader.next);
+        let began=Instant::now();
         let batch=reader.read(count,stop)?;
+        wait_seconds+=began.elapsed().as_secs_f64();
         read_seconds+=batch.read.as_secs_f64();
         let first=batch.start;
         let results:Vec<Result<Prepared>>=batch.fields.into_par_iter().enumerate().map(|(k,(y,c))|{
@@ -201,7 +229,7 @@ fn prepare_pal_until(engine:&Corrector,reader:&mut BatchReader,fields:&[FieldMet
         }).collect();
         for (k,p) in results.into_iter().enumerate(){prepared.push((first+k,p?));}
     }
-    Ok((prepared,read_seconds))
+    Ok((prepared,read_seconds,wait_seconds))
 }
 fn pal_batch_end(i:usize,end:usize,boundary:usize,parallel:usize)->usize{
     let next=i.saturating_add(parallel).min(end);
@@ -210,23 +238,61 @@ fn pal_batch_end(i:usize,end:usize,boundary:usize,parallel:usize)->usize{
 // Prepare independent PAL fields in bounded batches, retain the previous
 // four fields and look ahead by four. Finish only after every required
 // neighbor is ready, using precisely the original chronological order.
-fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     if start==end{return Ok(())}
+    let halo=if engine.options().pal_temporal{4}else{0};
+    let first=start.saturating_sub(halo);
+    let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),first)?;
+    if !engine.options().pal_prefetch{
+        return pal_range_inner(engine,fields,start,end,batch_boundary,parallel,stop,timing,consume,PalInput{next:first,source:PalSource::Direct(reader)});
+    }
+    let warm_boundary=start<batch_boundary&&batch_boundary<end;
+    std::thread::scope(|scope|->Result<()>{
+        // A rendezvous channel allows one future raw batch to be held
+        // by the reader while the current batch is filtered.
+        let (tx,rx)=mpsc::sync_channel::<RawBatch>(0);
+        let (resume_tx,resume_rx)=mpsc::channel::<()>();
+        let handle=scope.spawn(move||->Result<()>{
+            let mut i=start;
+            while i<end{
+                let next=pal_batch_end(i,end,batch_boundary,parallel);
+                let needed=next.saturating_add(halo).min(fields.len());
+                while reader.next<needed{
+                    let count=parallel.min(needed-reader.next);
+                    let batch=reader.read(count,stop)?;
+                    if tx.send(batch).is_err(){return Ok(())}
+                }
+                // Do not prefetch the measured range before the final
+                // warm-up output has started the benchmark clock.
+                if warm_boundary&&next==batch_boundary&&resume_rx.recv().is_err(){return Ok(())}
+                i=next;
+            }
+            Ok(())
+        });
+        let input=PalInput{next:first,source:PalSource::Prefetch{rx,resume:if warm_boundary{Some(resume_tx)}else{None}}};
+        // Ownership of input ensures the channels close on all return paths.
+        let result=pal_range_inner(engine,fields,start,end,batch_boundary,parallel,stop,timing,consume,input);
+        let read_result=handle.join().map_err(|_|anyhow::anyhow!("PAL input reader panicked"))?;
+        read_result?;
+        result
+    })
+}
+fn pal_range_inner(engine:&Corrector,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>,mut reader:PalInput)->Result<()>{
     let temporal=engine.options().pal_temporal;
     let halo=if temporal{4}else{0};
-    let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),start.saturating_sub(halo))?;
     let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
     let mut pairs:BTreeMap<(usize,usize),Vec<f64>>=BTreeMap::new();
     let mut i=start;
     while i<end{
         cancelled(stop)?;
+        if i==batch_boundary{reader.begin_measured()?;}
         cache.retain(|&k,_|k>=i.saturating_sub(halo));
         pairs.retain(|&(_,b),_|b>=i);
         let next=pal_batch_end(i,end,batch_boundary,parallel);
         let needed=next.saturating_add(halo).min(fields.len());
-        let (ready,read_seconds)=prepare_pal_until(engine,&mut reader,fields,needed,parallel,stop)?;
+        let (ready,read_seconds,wait_seconds)=prepare_pal_until(engine,&mut reader,fields,needed,parallel,stop)?;
         cache.extend(ready);
-        if i>=batch_boundary{timing.read_seconds+=read_seconds;}
+        if i>=batch_boundary{timing.read_seconds+=read_seconds;timing.wait_seconds+=wait_seconds;}
         // The finish task uses only the existing immutable prepared fields
         // and its own pair cache. The future prepare task owns the reader.
         // No extra filtering pool is created; Rayon steals work across both.
@@ -279,14 +345,14 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:u
         let future_end=pal_batch_end(next,end,batch_boundary,parallel);
         let future_needed=future_end.saturating_add(halo).min(fields.len());
         let overlap=engine.options().pal_pipeline&&next<end&&next!=batch_boundary&&reader.next<future_needed;
-        let (outputs,future,future_read)=if overlap{
+        let (outputs,future,future_read,future_wait)=if overlap{
             let (finished,prepared)=rayon::join(finish_batch,||prepare_pal_until(engine,&mut reader,fields,future_needed,parallel,stop));
-            let (future,seconds)=prepared?;
+            let (future,seconds,wait)=prepared?;
             let outputs=finished?;
             if i>=batch_boundary{timing.pal_overlap_batches+=1;}
-            (outputs,future,seconds)
-        }else{(finish_batch()?,Vec::new(),0.0)};
-        if i>=batch_boundary{timing.read_seconds+=future_read;}
+            (outputs,future,seconds,wait)
+        }else{(finish_batch()?,Vec::new(),0.0,0.0)};
+        if i>=batch_boundary{timing.read_seconds+=future_read;timing.wait_seconds+=future_wait;}
         for (k,out) in outputs.into_iter().enumerate(){
             cancelled(stop)?;
             let (out,seconds)=out?;
@@ -304,6 +370,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
     ensure!(!engine.options().pal_pair_cache||parallel>1,"PAL pair cache requires at least two concurrent fields");
     ensure!(!engine.options().pal_pipeline||(parallel>1&&!job.sync_io),"PAL pipeline requires at least two concurrent fields and no sync-io override");
+    ensure!(!engine.options().pal_prefetch||(parallel>1&&!job.sync_io),"PAL prefetch requires at least two concurrent fields and no sync-io override");
     if geometry.system==System::PAL&&parallel>1{
         return pal_range(engine,job,chroma,fields,start,end,batch_boundary,parallel,stop,timing,consume);
     }
@@ -411,7 +478,7 @@ pub fn verify_pal_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Resu
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,fast_norm:false,..selected})?;
+    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,pal_prefetch:false,fast_norm:false,..selected})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {
@@ -679,6 +746,20 @@ mod tests {
             assert_eq!(i,seen_range);assert_eq!(v,reference[i]);seen_range+=1;Ok(())
         })).unwrap();
         assert_eq!(seen_range,7);assert_eq!(range_timing.fields,4);
+        let prefetch_options=Options{pal_prefetch:true,..fused_options};
+        let prefetch_engine=Corrector::new(engine.geometry().clone(),prefetch_options).unwrap();
+        let prefetch_job=Job{parallel_fields:3,options:prefetch_options,sync_io:false,..job.clone()};
+        for (start,end,boundary) in [(0,count,0),(0,count,4),(2,8,3)]{
+            let mut timing=IoTiming::default();
+            let mut seen=start;
+            pool.install(||process_range(&prefetch_engine,&prefetch_job,&chroma,&meta,start,end,boundary,&stop,&mut timing,|i,v|{
+                assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
+            })).unwrap();
+            assert_eq!(seen,end);
+            assert_eq!(timing.fields,end-boundary);
+        }
+        let failure=pool.install(||process_range(&prefetch_engine,&prefetch_job,&chroma,&meta,0,count,4,&stop,&mut IoTiming::default(),|_,_|anyhow::bail!("consumer error")));
+        assert_eq!(failure.unwrap_err().to_string(),"consumer error");
         let pipeline_options=Options{pal_pipeline:true,..fused_options};
         let pipeline_engine=Corrector::new(engine.geometry().clone(),pipeline_options).unwrap();
         let pipeline_job=Job{parallel_fields:3,options:pipeline_options,sync_io:false,..job.clone()};
