@@ -4,7 +4,7 @@ A native Rust application for correcting periodic VHS luminance interference in 
 
 ## Usage
 
-Start the executable without arguments to open the desktop GUI. Select the input luma TBC file and start correction.
+Start the executable without arguments to open the desktop GUI. Select the input luma TBC file and start correction. On Windows 11 24H2 and later, the packaged GUI opens without allocating a console window. On older Windows versions, the GUI detaches from its console at startup; a brief console flash may occur. Command-line processing remains attached to the existing terminal.
 
 On Windows:
 

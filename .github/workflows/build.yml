@@ -42,8 +42,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & target/release/vhs-crosshatch-fix.exe --version
-          & target/release/vhs-crosshatch-fix.exe --help
+          $exe = "target/release/vhs-crosshatch-fix.exe"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 3) { throw "Expected a console-subsystem executable" }
+          $manifestText = [System.Text.Encoding]::UTF8.GetString($bytes)
+          if ($manifestText -notmatch 'consoleAllocationPolicy[^>]*>\s*detached\s*</') { throw "Detached console allocation manifest missing" }
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "CLI version check failed" }
+          $version
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or -not ($help -match 'Usage:')) { throw "CLI help check failed" }
+          $help
       - name: Check CLI (Linux)
         if: runner.os == 'Linux'
         run: |

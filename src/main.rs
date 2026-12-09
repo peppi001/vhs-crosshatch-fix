@@ -4,6 +4,35 @@ use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Instant
 use vhs_crosshatch_fix::tbc::{self,Progress};
 #[cfg(feature="gui")] mod gui;
 
+#[cfg(all(windows,feature="gui"))]
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn FreeConsole() -> i32;
+}
+
+#[cfg(all(windows,feature="gui"))]
+#[link(name="user32")]
+unsafe extern "system" {
+    fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+}
+
+#[cfg(feature="gui")]
+fn launch_gui() -> Result<()> {
+    // Older Windows versions ignore the console allocation manifest.
+    // Detach only when launching the desktop UI, never for CLI processing.
+    #[cfg(windows)]
+    unsafe { let _ = FreeConsole(); }
+    let result = gui::launch(None);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        let text: Vec<u16> = format!("{error:#}").encode_utf16().chain(Some(0)).collect();
+        let caption: Vec<u16> = "VHS Crosshatch Fix".encode_utf16().chain(Some(0)).collect();
+        // Both UTF-16 buffers are NUL-terminated and live through the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10); }
+    }
+    result
+}
+
 #[derive(Parser,Debug)]
 #[command(version,about="Native PAL and NTSC VHS TBC crosshatch correction")]
 struct Cli{
@@ -15,7 +44,7 @@ struct Cli{
 fn run()->Result<()> {
     let a=Cli::parse();
     let Some(input)=a.input else {
-        #[cfg(feature="gui")] {return gui::launch(None);}
+        #[cfg(feature="gui")] {return launch_gui();}
         #[cfg(not(feature="gui"))] {bail!("Specify a TBC input or use --help.");}
     };
     let job=tbc::production_job(input,a.output)?;
