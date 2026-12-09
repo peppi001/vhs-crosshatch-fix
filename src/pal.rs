@@ -216,9 +216,17 @@ fn v3_rows(v:&[u16],ch:&[f64],g:&Geometry,fast:bool)->Vec<u16>{
         });
     out
 }
-fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool,fast:bool)->Vec<u16>{
-    let s=g.shape();let a=map(c,|&v|v as f64-32767.0);
-    let ch=magnitudes(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N),fast);
+fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool,fast:bool,shared_chroma:Option<&[f64]>)->Vec<u16>{
+    let s=g.shape();
+    // The V4 envelope has a factor of two that the V3 demodulation
+    // does not. Keep V3 thresholds and the original correction formula.
+    // The smoothing and boundary treatment differ, so this is experimental.
+    let ch=if let Some(chrom)=shared_chroma{
+        map(chrom,|v|*v*0.5)
+    }else{
+        let a=map(c,|&v|v as f64-32767.0);
+        magnitudes(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N),fast)
+    };
     if fused_v3{return v3_rows(v,&ch,g,fast)}
     let z=real(v);let mut corr=vec![0.0;s.len()];
     for (f,sigma,k,th) in [(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)]{
@@ -316,9 +324,12 @@ fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
     });
     out
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool,shared:Option<&mut Option<(Vec<f64>,Vec<f64>)>>)->Vec<u16>{
+fn chroma_v4(c:&[u16],s:Shape,fused:bool,fast:bool)->Vec<f64>{
+    blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R)
+}
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool,shared:Option<&mut Option<(Vec<f64>,Vec<f64>)>>,shared_chroma:Option<Vec<f64>>)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
-    let chrom=blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R);
+    let chrom=shared_chroma.unwrap_or_else(||chroma_v4(c,s,fused,fast));
     let e=if sparse{
         let needed=phase_rows(&chrom,m,g,3500.0);
         if !needed.iter().any(|&v|v){return v.to_vec()}
@@ -461,18 +472,19 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch,fast);
     let v2_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let z3=v3(&z2,c,g,fused,fused_v3,fast);
+    let chrom=if shared_chroma{Some(chroma_v4(c,s,fused,fast))}else{None};
+    let z3=v3(&z2,c,g,fused,fused_v3,fast,chrom.as_deref());
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
     let mut shared=None;
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis,if shared_analysis{Some(&mut shared)}else{None});
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis,if shared_analysis{Some(&mut shared)}else{None},chrom);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -680,8 +692,8 @@ mod v3_row_tests{
         }).collect();
         for fft in [false,true]{
             with_fft_gaussian(fft,||{
-                let reference=v3(&y,&c,&g,true,false,false);
-                let actual=v3(&y,&c,&g,true,true,false);
+                let reference=v3(&y,&c,&g,true,false,false,None);
+                let actual=v3(&y,&c,&g,true,true,false,None);
                 assert_eq!(reference,actual);
                 assert!(reference.iter().zip(&y).any(|(&a,&b)|a!=b));
             });
@@ -753,8 +765,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -855,8 +867,8 @@ mod shared_analysis_tests{
         let mut m=FieldMeta::default();
         m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false);
             assert_eq!(a.z,b.z);
             let t=a.temporal.as_ref().unwrap();let u=b.temporal.as_ref().unwrap();
             assert_eq!(t.lo,u.lo);assert_eq!(t.valid,u.valid);assert_eq!(t.es,u.es);
@@ -866,6 +878,36 @@ mod shared_analysis_tests{
             let out=finish(&b,&[(&a,2)],&g);
             assert_eq!(out.len(),s.len());
             for i in 0..s.len(){if u.g[i]==0.0{assert_eq!(out[i],b.z[i]);}}
+        });
+    }
+}
+
+#[cfg(test)]
+mod shared_chroma_tests{
+    use super::*;
+    #[test]
+    fn shared_chroma_keeps_original_v4_estimate_and_temporal_geometry(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+1800.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|{
+            let amp=1000+(i/s.w)*30;
+            (32767i32+[amp as i32,0,-(amp as i32),0][(i%s.w)%4]) as u16
+        }).collect();
+        let m=FieldMeta::default();
+        with_fft_gaussian(true,||{
+            let chrom=chroma_v4(&c,s,true,true);
+            let half=map(&chrom,|v|*v*0.5);
+            let a=v3(&y,&c,&g,true,true,true,Some(&chrom));
+            let b=v3_rows(&y,&half,&g,true);
+            assert_eq!(a,b);
+            for r in [0,21,285,312]{assert_eq!(&a[r*s.w..(r+1)*s.w],&y[r*s.w..(r+1)*s.w]);}
+            let p=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false);
+            let q=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,true);
+            assert_eq!(p.temporal.as_ref().unwrap().ch,chrom);
+            assert_eq!(q.temporal.as_ref().unwrap().ch,chrom);
+            assert_eq!(p.temporal.as_ref().unwrap().valid,q.temporal.as_ref().unwrap().valid);
+            assert_eq!(q.z.len(),s.len());
         });
     }
 }
