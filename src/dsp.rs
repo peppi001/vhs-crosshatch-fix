@@ -8,6 +8,9 @@ use std::cell::Cell;
 
 thread_local! {
     static FIELD_WORKER: Cell<bool> = const { Cell::new(false) };
+    // These plans are used only by the fixed PAL geometries.
+    static PAL_FFT_PLANNER: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
+    static PAL_NOTCH_MASKS: RefCell<HashMap<(usize,usize,u64),Arc<Vec<f64>>>> = RefCell::new(HashMap::new());
     static FFT_GAUSSIAN: Cell<bool> = const { Cell::new(false) };
     static SYMMETRIC_FIR: Cell<bool> = const { Cell::new(false) };
     static GAUSSIAN_PLANS: RefCell<HashMap<(usize,u64),Arc<GaussianFftPlan>>> = RefCell::new(HashMap::new());
@@ -468,21 +471,55 @@ pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     out
 }
 pub fn hilbert_mag(a:&[f64],s:Shape)->Vec<f64>{
-    let mut plan=FftPlanner::<f64>::new();let forward=plan.plan_fft_forward(s.w);let inverse=plan.plan_fft_inverse(s.w);
+    let (forward,inverse)=PAL_FFT_PLANNER.with(|p|{
+        let mut p=p.borrow_mut();
+        (p.plan_fft_forward(s.w),p.plan_fft_inverse(s.w))
+    });
+    let scratch_len=forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)|{
-        let mut v:Vec<_>=row.iter().map(|&x|C::new(x,0.0)).collect();forward.process(&mut v);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len()))
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();scratch_len]),|(v,scratch),(dst,row)|{
+        for (d,&x) in v.iter_mut().zip(row){*d=C::new(x,0.0);}
+        forward.process_with_scratch(v,scratch);
         for (i,x) in v.iter_mut().enumerate(){
             if i==0 || (s.w%2==0 && i==s.w/2) {} else if i<=(s.w-1)/2 {*x*=2.0} else {*x=C::default()}
-        } inverse.process(&mut v);for (d,x) in dst.iter_mut().zip(v){*d=x.norm()/s.w as f64;}
+        }
+        inverse.process_with_scratch(v,scratch);
+        for (d,x) in dst.iter_mut().zip(v.iter()){*d=x.norm()/s.w as f64;}
     });out
 }
 fn fft2(a:&mut [C],s:Shape,inverse:bool){
-    let mut plan=FftPlanner::<f64>::new();
-    let row=if inverse{plan.plan_fft_inverse(s.w)}else{plan.plan_fft_forward(s.w)};
-    let col=if inverse{plan.plan_fft_inverse(s.h)}else{plan.plan_fft_forward(s.h)};
-    a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).for_each(|r|row.process(r));
-    let mut t=transpose(a,s);t.par_chunks_mut(s.h).with_min_len(parallel_min_len()).for_each(|r|col.process(r));a.copy_from_slice(&transpose(&t,s.transpose()));
+    let (row,col)=PAL_FFT_PLANNER.with(|p|{
+        let mut p=p.borrow_mut();
+        let row=if inverse{p.plan_fft_inverse(s.w)}else{p.plan_fft_forward(s.w)};
+        let col=if inverse{p.plan_fft_inverse(s.h)}else{p.plan_fft_forward(s.h)};
+        (row,col)
+    });
+    a.par_chunks_mut(s.w).with_min_len(parallel_min_len())
+        .for_each_init(||vec![C::default();row.get_inplace_scratch_len()],|scratch,r|row.process_with_scratch(r,scratch));
+    let mut t=transpose(a,s);
+    t.par_chunks_mut(s.h).with_min_len(parallel_min_len())
+        .for_each_init(||vec![C::default();col.get_inplace_scratch_len()],|scratch,r|col.process_with_scratch(r,scratch));
+    a.copy_from_slice(&transpose(&t,s.transpose()));
+}
+fn pal_notch_mask(p:Shape,fs:f64)->Arc<Vec<f64>>{
+    PAL_NOTCH_MASKS.with(|cache|{
+        let key=(p.h,p.w,fs.to_bits());
+        let mut cache=cache.borrow_mut();
+        if let Some(mask)=cache.get(&key){return mask.clone()}
+        let mask:Vec<f64>=(0..p.len()).map(|i|{
+            let y=i/p.w;let x=i%p.w;
+            let fy=y.min(p.h-y) as f64/p.h as f64;
+            let fx=x.min(p.w-x) as f64*fs/p.w as f64;
+            let m1=(-0.5*((fx-1.26)/0.23).powi(2)-0.5*((fy-0.25)/0.075).powi(2)).exp();
+            let m2=(-0.5*((fx-2.51)/0.24).powi(2)-0.5*((fy-0.5)/0.18).powi(2)).exp();
+            1.0-(1.0-0.97*m1)*(1.0-0.97*m2)
+        }).collect();
+        let mask=Arc::new(mask);
+        if cache.len()>=4{cache.clear();}
+        cache.insert(key,mask.clone());
+        mask
+    })
 }
 pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     let p=Shape{h:s.h+48,w:s.w+192};
@@ -491,14 +528,9 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
         let x=index((i%p.w) as isize-96,s.w,Boundary::Mirror);C::new(a[y*s.w+x],0.0)
     }).collect();
     fft2(&mut v,p,false);
-    v.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,z)| {
-        let y=i/p.w;let x=i%p.w;
-        let fy=y.min(p.h-y) as f64/p.h as f64;
-        let fx=x.min(p.w-x) as f64*fs/p.w as f64;
-        let m1=(-0.5*((fx-1.26)/0.23).powi(2)-0.5*((fy-0.25)/0.075).powi(2)).exp();
-        let m2=(-0.5*((fx-2.51)/0.24).powi(2)-0.5*((fy-0.5)/0.18).powi(2)).exp();
-        *z*=1.0-(1.0-0.97*m1)*(1.0-0.97*m2);
-    });fft2(&mut v,p,true);
+    let mask=pal_notch_mask(p,fs);
+    v.par_iter_mut().with_min_len(parallel_min_len()).zip(mask.par_iter()).for_each(|(z,&weight)|*z*=weight);
+    fft2(&mut v,p,true);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|v[(i/s.w+24)*p.w+i%s.w+96].re/p.len() as f64).collect()
 }
 #[cfg(test)]

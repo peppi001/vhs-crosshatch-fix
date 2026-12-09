@@ -20,7 +20,7 @@ struct Cli{
     #[arg(long,value_enum,default_value="cpu",hide=true)] backend:Backend,
     /// Worker threads (0 = automatic).
     #[arg(long,default_value_t=0)] threads:usize,
-    /// Concurrent NTSC fields (0 = automatic, 1 = intra-field parallelism only; max 16).
+    /// Concurrent fields (0 = automatic, 1 = intra-field parallelism only; max 16 NTSC / 8 PAL).
     #[arg(long,default_value_t=0)] parallel_fields:usize,
     /// Disable NTSC batch prefetch for an I/O comparison.
     #[arg(long)] sync_io:bool,

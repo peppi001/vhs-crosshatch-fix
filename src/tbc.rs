@@ -46,8 +46,13 @@ fn check_paths(input:&[PathBuf],targets:&[PathBuf])->Result<()>{
     Ok(())
 }
 pub fn effective_parallel_fields(system:System,requested:usize)->usize{
-    if system!=System::NTSC{return 1}
     let workers=rayon::current_num_threads().max(1);
+    if system==System::PAL {
+        // PAL prepared fields are larger and retain temporal context.
+        // Keep serial scheduling as the default until real benchmarks.
+        if requested==0{return 1}
+        return requested.min(workers).min(8).max(1)
+    }
     if requested==0{workers.min(5)}else{requested.min(workers).min(16).max(1)}
 }
 // A batch contains only raw samples; at most one future batch is read
@@ -161,10 +166,59 @@ fn ntsc_phase(engine:&Corrector,job:&Job,chroma:&Path,meta:&[FieldMeta],start:us
         result
     })
 }
+// The original neighbor selection is shared by serial and batched PAL.
+fn pal_neighbors(fields:&[FieldMeta],i:usize,temporal:bool)->Vec<usize>{
+    if !temporal{return Vec::new()}
+    [-4isize,-2,2,4].into_iter().filter_map(|d|i.checked_add_signed(d))
+        .filter(|&k|k<fields.len()&&fields[k].is_first_field==fields[i].is_first_field&&!fields[k].is_duplicate_field&&!fields[i].is_duplicate_field).collect()
+}
+// Prepare independent PAL fields in bounded batches, retain the previous
+// four fields and look ahead by four. Finish only after every required
+// neighbor is ready, using precisely the original chronological order.
+fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,parallel:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    if start==end{return Ok(())}
+    let temporal=engine.options().pal_temporal;
+    let halo=if temporal{4}else{0};
+    let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),start.saturating_sub(halo))?;
+    let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
+    let mut i=start;
+    while i<end{
+        cancelled(stop)?;
+        cache.retain(|&k,_|k>=i.saturating_sub(halo));
+        let mut next=(i+parallel).min(end);
+        if i<batch_boundary&&batch_boundary<next{next=batch_boundary;}
+        let needed=next.saturating_add(halo).min(fields.len());
+        while reader.next<needed{
+            let count=parallel.min(needed-reader.next);
+            let batch=reader.read(count,stop)?;
+            let first=batch.start;
+            let prepared:Vec<Result<Prepared>>=batch.fields.into_par_iter().enumerate().map(|(k,(y,c))|{
+                cancelled(stop)?;
+                crate::dsp::field_worker(||engine.prepare(&y,&c,&fields[first+k]))
+            }).collect();
+            for (k,p) in prepared.into_iter().enumerate(){cache.insert(first+k,p?);}
+        }
+        let outputs:Vec<Result<Vec<u16>>>=(i..next).into_par_iter().map(|k|{
+            cancelled(stop)?;
+            let indices=pal_neighbors(fields,k,temporal);
+            let neighbors:Vec<_>=indices.iter().map(|&n|(&cache[&n],k.abs_diff(n))).collect();
+            Ok(crate::dsp::field_worker(||engine.finish(&cache[&k],&neighbors)))
+        }).collect();
+        for (k,out) in outputs.into_iter().enumerate(){
+            cancelled(stop)?;
+            consume(i+k,out?)?;
+        }
+        i=next;
+    }
+    Ok(())
+}
 fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let geometry=engine.geometry();
-    let n=geometry.samples();let total=fields.len();
+    let n=geometry.samples();
     let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
+    if geometry.system==System::PAL&&parallel>1{
+        return pal_range(engine,job,chroma,fields,start,end,batch_boundary,parallel,stop,consume);
+    }
     if parallel>1 {
         // Keep the warm-up and measured phases separate: no measured input
         // can be prefetched or filtered before the benchmark clock starts.
@@ -182,9 +236,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
         for i in start..end {
             cancelled(stop)?;
             cache.retain(|&k,_|k>=i.saturating_sub(4));
-            let indices:Vec<_>=if geometry.system==System::PAL&&job.options.pal_temporal {
-                [-4isize,-2,2,4].into_iter().filter_map(|d|i.checked_add_signed(d)).filter(|&k|k<total&&fields[k].is_first_field==fields[i].is_first_field&&!fields[k].is_duplicate_field&&!fields[i].is_duplicate_field).collect()
-            } else {Vec::new()};
+            let indices=if geometry.system==System::PAL{pal_neighbors(fields,i,job.options.pal_temporal)}else{Vec::new()};
             for k in std::iter::once(i).chain(indices.iter().copied()){
                 cancelled(stop)?;
                 if let std::collections::btree_map::Entry::Vacant(slot)=cache.entry(k){
@@ -364,6 +416,42 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pal_batches_match_serial_temporal_output(){
+        let dir=tempfile::tempdir().unwrap();
+        let input=dir.path().join("input.tbc");
+        let chroma=dir.path().join("input_chroma.tbc");
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let count=9;
+        let mut y=File::create(&input).unwrap();
+        let mut c=File::create(&chroma).unwrap();
+        for i in 0..count{
+            let ys:Vec<u16>=(0..g.samples()).map(|x|(28000+(x*71+i*123)%5000) as u16).collect();
+            let cs:Vec<u16>=(0..g.samples()).map(|x|[43767,32767,21767,32767][(x%g.width+i)%4]).collect();
+            for (f,s) in [(&mut y,ys),(&mut c,cs)]{
+                let bytes:Vec<_>=s.iter().flat_map(|x|x.to_le_bytes()).collect();
+                f.write_all(&bytes).unwrap();
+            }
+        }
+        drop((y,c));
+        let mut meta:Vec<_>=(0..count).map(|i|FieldMeta{is_first_field:i%2==0,..Default::default()}).collect();
+        meta[3].is_duplicate_field=true;
+        meta[4].dropouts.field_line.push(120);
+        let stop=AtomicBool::new(false);
+        let options=Options::default();
+        let engine=Corrector::new(g,options).unwrap();
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let job=Job{input,chroma:Some(chroma.clone()),metadata:None,output:None,options,parallel_fields:1,sync_io:true};
+        let mut reference=Vec::new();
+        pool.install(||process_range(&engine,&job,&chroma,&meta,0,count,4,&stop,&mut IoTiming::default(),|i,v|{
+            assert_eq!(i,reference.len());reference.push(v);Ok(())
+        })).unwrap();
+        let mut seen=0;
+        pool.install(||process_range(&engine,&Job{parallel_fields:3,..job.clone()},&chroma,&meta,0,count,4,&stop,&mut IoTiming::default(),|i,v|{
+            assert_eq!(i,seen);assert_eq!(v,reference[i]);seen+=1;Ok(())
+        })).unwrap();
+        assert_eq!(seen,count);
+    }
     #[test]
     fn bounded_pipeline_preserves_order_and_warmup(){
         let dir=tempfile::tempdir().unwrap();
