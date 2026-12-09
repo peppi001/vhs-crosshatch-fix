@@ -556,7 +556,7 @@ struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>
 // notch residual. The fixed and phase-tracked estimates for overlapping
 // harmonics share the correction budget instead of filtering each other's
 // already quantized outputs. This is intentionally a new algorithm.
-fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry,fast:bool)->Vec<f64>{
+fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry,fast:bool,shared_spatial:bool)->Vec<f64>{
     let s=g.shape();
     let phase_gate=weights_rows(ch,amp,m,g,3500.0,8500.0,850.0,2300.0);
     let taper=v3_taper(g);
@@ -565,6 +565,7 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
     let fc=fixed.map(|(f,_,_,_)|carrier(s.w,f/FS));
     let ac=adaptive.map(|(h,_,_)|carrier(s.w,h as f64*1.254/FS));
     let ff=fixed.map(|(_,sigma,_,_)|ComplexRowFilter::new(s.w,sigma,N));
+    let multi=if shared_spatial{Some(MultiEnvelopePlan::<3>::new(s.w,fixed.map(|(f,sigma,_,_)|(f/FS,sigma))))}else{None};
     let af=adaptive.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
     let (top,bottom)=g.bounds();
     let mut out=base.to_vec();
@@ -573,8 +574,8 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
             let fs:[ComplexRowScratch;3]=std::array::from_fn(|i|ff[i].scratch());
             let as_:[ComplexRowScratch;3]=std::array::from_fn(|i|af[i].scratch());
             (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
-             vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),fs,as_)
-        },|(modulated,e,refs,pred,corr,budget,confidence,sos_buf,fs,as_),(r,dst)|{
+             vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),fs,as_,multi.as_ref().map(|p|p.scratch()))
+        },|(modulated,e,refs,pred,corr,budget,confidence,sos_buf,fs,as_,multi_s),(r,dst)|{
             if !valid_row(m,r){return}
             let start=r*s.w;
             let input=&base[start..start+s.w];
@@ -591,14 +592,19 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
             let phase_needed=pg[g.x0..g.x1].iter().any(|&v|v>0.0);
             if !fixed_needed&&!phase_needed{return}
             corr.fill(0.0);
+            if fixed_needed{if let (Some(p),Some(scratch))=(&multi,multi_s.as_mut()){p.forward_row(input,scratch);}}
             // 0.627 MHz has only the fixed estimate. 1.26/2.51 MHz
             // also have a phase-tracked estimate; use complementary gains.
             for lane in 0..3{
                 budget.fill(0.0);
                 if fixed_needed{
                     let (_,_,k,th)=fixed[lane];
-                    for ((v,&a),&c) in modulated.iter_mut().zip(input).zip(&fc[lane]){*v=c*a;}
-                    ff[lane].apply(modulated,e,&mut fs[lane]);
+                    if let (Some(p),Some(scratch))=(&multi,multi_s.as_mut()){
+                        p.nearest_band(lane,input,e,g.x0,g.x1,scratch);
+                    }else{
+                        for ((v,&a),&c) in modulated.iter_mut().zip(input).zip(&fc[lane]){*v=c*a;}
+                        ff[lane].apply(modulated,e,&mut fs[lane]);
+                    }
                     for x in g.x0..g.x1{
                         let q=e[x]*2.0;
                         let w=confidence[x]*((magnitude(q,fast)-th)/(th*2.0)).clamp(0.0,1.0)*k;
@@ -710,7 +716,7 @@ fn shared_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usiz
             });
     (a,b)
 }
-pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool)->Prepared{
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool,shared_spatial:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
@@ -734,7 +740,7 @@ pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,pa
     }
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let spatial=unified_spatial(&base,&ch,&amp,&unit,m,g,fast);
+    let spatial=unified_spatial(&base,&ch,&amp,&unit,m,g,fast,shared_spatial);
     drop(base);drop(unit);
     let spatial_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
@@ -1228,7 +1234,7 @@ mod unified_v6_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let p=prepare_v6(&y,&c,&m,&g,true,false,false);
+            let p=prepare_v6(&y,&c,&m,&g,true,false,false,false);
             let z=p.float_z.as_ref().unwrap();
             assert!(z.iter().all(|v|v.is_finite()));
             let sim=pair_similarity(&p,&p,2,&g,true);
@@ -1286,6 +1292,33 @@ mod shared_temporal_tests{
                         assert!((a[i]-c[i]).norm()<1e-6);
                         assert!((b[i]-d[i]).norm()<1e-6);
                     }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_spatial_tests{
+    use super::*;
+    #[test]
+    fn three_fixed_envelopes_match_nearest_reference(){
+        let bands=[(0.627/FS,19.0),(1.26/FS,13.0),(2.51/FS,9.0)];
+        for w in [127,1135]{
+            let input:Vec<_>=(0..w).map(|x|(x*7919%65536) as f64+0.25*(x as f64).sin()).collect();
+            with_fft_gaussian(true,||{
+                let plan=MultiEnvelopePlan::<3>::new(w,bands);
+                let mut scratch=plan.scratch();
+                plan.forward_row(&input,&mut scratch);
+                let mut actual=vec![C::default();w];
+                let mut expected=actual.clone();
+                for (i,(cycles,sigma)) in bands.into_iter().enumerate(){
+                    let carr=carrier(w,cycles);
+                    let modulated:Vec<_>=input.iter().zip(&carr).map(|(&v,&c)|c*v).collect();
+                    let f=ComplexRowFilter::new(w,sigma,N);
+                    f.apply(&modulated,&mut expected,&mut f.scratch());
+                    plan.nearest_band(i,&input,&mut actual,0,w,&mut scratch);
+                    assert!(actual.iter().zip(&expected).all(|(a,b)|(*a-*b).norm()<1e-6));
                 }
             });
         }
