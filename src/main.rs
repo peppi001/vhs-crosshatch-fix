@@ -24,6 +24,10 @@ struct Cli{
     #[arg(long,default_value_t=0)] parallel_fields:usize,
     /// Disable NTSC batch prefetch for an I/O comparison.
     #[arg(long)] sync_io:bool,
+    /// Experimental row-local R4 modulation and vertical projection.
+    #[arg(long)] fused_rows:bool,
+    /// Compare fused R4 against the original R4 with the same numerical options.
+    #[arg(long,conflicts_with_all=["benchmark_fields","verify_r4_fields","verify_fast_fields","verify_fft_fields","ntsc_r3"],value_parser=clap::value_parser!(u64).range(1..))] verify_fused_fields:Option<u64>,
     /// Use the preserved two-pass NTSC R3 reference instead of single-pass R4.
     #[arg(long)] ntsc_r3:bool,
     /// Compare R4 against R3 over N input fields, without writing output files.
@@ -53,15 +57,25 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some(){bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir||a.ntsc_r3||a.verify_r4_fields.is_some()||a.fused_rows||a.verify_fused_fields.is_some(){bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
     let _=a.backend;
-    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm,symmetric_fir:a.symmetric_fir,ntsc_r3:a.ntsc_r3}};
+    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm,symmetric_fir:a.symmetric_fir,ntsc_r3:a.ntsc_r3,fused_rows:a.fused_rows}};
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
+    if let Some(n)=a.verify_fused_fields {
+        let v=tbc::verify_fused(&job,&stop,usize::try_from(n)?)?;
+        println!("Fused R4 comparison: {} fields | {} samples",v.fields,v.samples);
+        println!("Reference: original R4 | Candidate: fused rows (same numerical options)");
+        println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
+            100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
+        println!("Protected samples modified by candidate: {}",v.protected_changes);
+        anyhow::ensure!(v.changed==0&&v.protected_changes==0,"Fused output differs from reference");
+        return Ok(());
+    }
     if let Some(n)=a.verify_r4_fields {
         let v=tbc::verify_r4(&job,&stop,usize::try_from(n)?)?;
         println!("R4 comparison: {} fields | {} samples",v.fields,v.samples);
@@ -89,6 +103,7 @@ fn run()->Result<()> {
         println!("Concurrent fields: {}",b.parallel_fields);
         if b.system==vhs_crosshatch_fix::System::NTSC{println!("NTSC algorithm: {}",if a.ntsc_r3{"R3 (two-pass reference)"}else{"R4 (single-pass candidate)"});}
         println!("Gaussian engine: {}",if a.fft_gaussian {"experimental FFT (long horizontal FIR)"} else {"direct FIR"});
+        println!("Fused rows: {}",if a.fused_rows{"on"}else{"off"});
         println!("Symmetric FIR: {}",if a.symmetric_fir{"requested (AVX/FMA when available)"}else{"off"});
         println!("Complex magnitude: {}",if a.fast_norm{"experimental sqrt(re*re+im*im)"}else{"standard hypot"});
         println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);

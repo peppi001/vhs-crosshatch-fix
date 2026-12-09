@@ -369,6 +369,85 @@ pub fn env(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
     out.par_iter_mut().with_min_len(parallel_min_len()).for_each(|v|*v=*v*2.0);
     out
 }
+// Row-local modulation, padding, convolution and scaling. The original
+// multiply, filter and scale order is preserved for every sample.
+pub fn env_fused(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
+    assert_eq!(a.len(),s.len());assert_eq!(c.len(),s.w);
+    if sigma<=0.0 || s.len()==0{return env(a,c,s,sigma,b)}
+    let radius=(4.0*sigma+0.5) as isize;
+    let r=radius as usize;
+    let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+    let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
+    let left:Vec<_>=(-radius..0).map(|j|index(j,s.w,b)).collect();
+    let right:Vec<_>=(0..radius).map(|j|index(s.w as isize+j,s.w,b)).collect();
+    let mut out=vec![C::default();s.len()];
+    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
+    if sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
+        let plan=gaussian_fft_plan(s.w,sigma,&weights);
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w))
+            .for_each_init(||(vec![C::default();plan.n],vec![C::default();plan.scratch_len]),|(buf,scratch),(dst,row)|{
+                for ((d,&v),&phase) in buf[r..r+s.w].iter_mut().zip(row).zip(c){*d=phase*v;}
+                for (j,&i) in left.iter().enumerate(){buf[j]=buf[r+i];}
+                for (j,&i) in right.iter().enumerate(){buf[r+s.w+j]=buf[r+i];}
+                buf[s.w+2*r..].fill(C::default());
+                plan.forward.process_with_scratch(buf,scratch);
+                for (v,&k) in buf.iter_mut().zip(&plan.kernel){*v*=k;}
+                plan.inverse.process_with_scratch(buf,scratch);
+                for (d,&v) in dst.iter_mut().zip(&buf[r..r+s.w]){*d=v*2.0;}
+            });
+    }else{
+        let offsets:Vec<_>=(0..weights.len()).map(|j|j*2).collect();
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w))
+            .for_each_init(||vec![C::default();s.w+2*r],|buf,(dst,row)|{
+                for ((d,&v),&phase) in buf[r..r+s.w].iter_mut().zip(row).zip(c){*d=phase*v;}
+                for (j,&i) in left.iter().enumerate(){buf[j]=buf[r+i];}
+                for (j,&i) in right.iter().enumerate(){buf[r+s.w+j]=buf[r+i];}
+                gaussian_convolve(C::lanes(buf),C::lanes_mut(dst),&offsets,&weights,symmetric);
+                for v in dst{*v=*v*2.0;}
+            });
+    }
+    out
+}
+// Keep only the vertical FIR's modulated halo in a per-worker ring.
+// Every original source row is rotated before convolution, and the output
+// rotation follows it, exactly as in project(). Reflect indices are unchanged.
+pub fn project_fused(a:&[C],s:Shape,mode:f64)->Vec<C>{
+    assert_eq!(a.len(),s.len());
+    if s.len()==0{return Vec::new()}
+    let sigma=2.2_f64;
+    let radius=(4.0*sigma+0.5) as isize;
+    let taps=(2*radius+1) as usize;
+    let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+    let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
+    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
+    let rot=carrier(s.h,mode);
+    let mut out=vec![C::default();s.len()];
+    // Blocks allow intra-field parallelism without sharing mutable scratch.
+    // The usual field-worker path processes blocks serially and reuses the ring.
+    let rows_per_block=32usize;
+    out.par_chunks_mut(s.w*rows_per_block).with_min_len(parallel_min_len()).enumerate()
+        .for_each_init(||(vec![C::default();taps*s.w],vec![usize::MAX;taps],vec![0usize;taps]),|(ring,tags,offsets),(block,dst)|{
+            for (local,row) in dst.chunks_mut(s.w).enumerate(){
+                let y=block*rows_per_block+local;
+                for (j,d) in (-radius..=radius).enumerate(){
+                    let src_y=index(y as isize+d,s.h,Boundary::Reflect);
+                    let slot=src_y%taps;
+                    // All reflected source indices within one window differ
+                    // by at most taps-1, so distinct rows cannot collide.
+                    if tags[slot]!=src_y{
+                        let phase=rot[src_y];
+                        for (v,&src) in ring[slot*s.w..(slot+1)*s.w].iter_mut().zip(&a[src_y*s.w..(src_y+1)*s.w]){*v=src*phase;}
+                        tags[slot]=src_y;
+                    }
+                    offsets[j]=slot*s.w*2;
+                }
+                gaussian_convolve(C::lanes(ring),C::lanes_mut(row),offsets,&weights,symmetric);
+                let phase=rot[y].conj();
+                for v in row{*v=*v*phase;}
+            }
+        });
+    out
+}
 pub fn mag(a:&[C])->Vec<f64>{map(a,|v|v.norm())}
 pub fn highpass(a:&[f64],s:Shape,sigma:f64)->Vec<f64>{zip(a,&gaussian(a,s,sigma,false,Boundary::Reflect),|x,y|x-y)}
 pub fn line_mode(a:&[C],s:Shape,lag:usize)->Vec<C>{
@@ -468,6 +547,28 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                         let y=reference_gaussian(&complex,s,sigma,vertical,b);
                         assert!(x.iter().zip(y).all(|(a,b)|a.re.to_bits()==b.re.to_bits()&&a.im.to_bits()==b.im.to_bits()));
                     }
+                }
+            }
+        }
+    }
+    #[test] fn fused_rows_match_original(){
+        for s in [Shape{h:7,w:13},Shape{h:35,w:173},Shape{h:67,w:910}]{
+            let a:Vec<_>=(0..s.len()).map(|i|(i*7919%65536) as f64-32768.0).collect();
+            let carr=carrier(s.w,40.0/s.w as f64);
+            for fft in [false,true]{
+                for symmetric in [false,true]{
+                    with_fft_gaussian(fft,||with_symmetric_fir(symmetric,||{
+                        for sigma in [0.65,6.0,11.0,12.0]{
+                            for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
+                                let expected=env(&a,&carr,s,sigma,b);
+                                let actual=env_fused(&a,&carr,s,sigma,b);
+                                assert_eq!(expected,actual);
+                                for mode in [0.0,0.25,-0.25,0.5]{
+                                    assert_eq!(project(&expected,s,mode),project_fused(&expected,s,mode));
+                                }
+                            }
+                        }
+                    }));
                 }
             }
         }

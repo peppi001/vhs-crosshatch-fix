@@ -106,3 +106,21 @@ fn r4_weak_crosshatch_on_coherent_texture(){
     assert!(rms(&out)<rms(&y)*0.7);
     assert!(rms(&clean_out)<=1.0);
 }
+
+#[test]
+fn r4_fused_matches_accepted_math(){
+    let g=geometry(System::NTSC);
+    let n=g.samples();
+    let y:Vec<u16>=(0..n).map(|i|{
+        let p=std::f64::consts::TAU*(40.0*(i%g.width) as f64/g.width as f64+(i/g.width) as f64*0.25);
+        (30000.0+350.0*p.cos()+250.0*(2.0*p).cos()+(i*71%900) as f64).round() as u16
+    }).collect();
+    let c:Vec<u16>=(0..n).map(|i|[42767,32767,22767,32767][i%4]).collect();
+    let m=FieldMeta{dropouts:Dropouts{field_line:vec![120]},..Default::default()};
+    for fft in [false,true]{
+        let o=Options{fft_gaussian:fft,fast_norm:fft,ntsc_coherent:0.3,..Default::default()};
+        let reference=Corrector::new(g.clone(),o).unwrap();
+        let candidate=Corrector::new(g.clone(),Options{fused_rows:true,..o}).unwrap();
+        assert_eq!(reference.finish(&reference.prepare(&y,&c,&m).unwrap(),&[]),candidate.finish(&candidate.prepare(&y,&c,&m).unwrap(),&[]));
+    }
+}
