@@ -209,6 +209,8 @@ mod tests {
             assert_eq!(pool.install(||correct(&y,&c,&m,&g,o)),expected);
             let actual:Vec<_>=pool.install(||(0..2).into_par_iter().map(|_|field_worker(||correct(&y,&c,&m,&g,o))).collect());
             assert!(actual.iter().all(|v|v==&expected));
+            let fft=pool.install(||with_fft_gaussian(true,||correct(&y,&c,&m,&g,o)));
+            assert!(fft.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
         }
     }
 }

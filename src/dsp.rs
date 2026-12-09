@@ -1,12 +1,15 @@
 //! Shared numerical primitives. Boundary conventions follow SciPy ndimage.
 use num_complex::Complex64 as C;
 use rayon::prelude::*;
-use rustfft::FftPlanner;
+use rustfft::{Fft,FftPlanner};
+use std::{collections::HashMap,sync::Arc,cell::RefCell};
 use std::ops::{Add, Mul};
 use std::cell::Cell;
 
 thread_local! {
     static FIELD_WORKER: Cell<bool> = const { Cell::new(false) };
+    static FFT_GAUSSIAN: Cell<bool> = const { Cell::new(false) };
+    static GAUSSIAN_PLANS: RefCell<HashMap<(usize,u64),Arc<GaussianFftPlan>>> = RefCell::new(HashMap::new());
 }
 // Disable splitting of indexed Rayon primitives when a field itself is a
 // work item. No extra thread pool is created; one Rayon worker owns a field.
@@ -18,6 +21,16 @@ pub(crate) fn field_worker<T>(f: impl FnOnce() -> T) -> T {
         struct Reset<'a>(&'a Cell<bool>, bool);
         impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(self.1); } }
         let _reset = Reset(flag, flag.replace(true));
+        f()
+    })
+}
+
+// The choice is scoped to the field, not a process-wide setting.
+pub(crate) fn with_fft_gaussian<T>(enabled:bool,f:impl FnOnce()->T)->T{
+    FFT_GAUSSIAN.with(|flag|{
+        struct Reset<'a>(&'a Cell<bool>,bool);
+        impl Drop for Reset<'_>{fn drop(&mut self){self.0.set(self.1);}}
+        let _reset=Reset(flag,flag.replace(enabled));
         f()
     })
 }
@@ -51,14 +64,20 @@ pub trait GaussianSample: Copy + Default + Send + Sync + Add<Output=Self> + Mul<
     const LANES: usize;
     fn lanes(a: &[Self]) -> &[f64];
     fn lanes_mut(a: &mut [Self]) -> &mut [f64];
+    fn to_complex(self)->C;
+    fn from_complex(v:C)->Self;
 }
 impl GaussianSample for f64 {
     const LANES: usize=1;
     fn lanes(a:&[Self])->&[f64]{a}
     fn lanes_mut(a:&mut [Self])->&mut [f64]{a}
+    fn to_complex(self)->C{C::new(self,0.0)}
+    fn from_complex(v:C)->Self{v.re}
 }
 impl GaussianSample for C {
     const LANES: usize=2;
+    fn to_complex(self)->C{self}
+    fn from_complex(v:C)->Self{v}
     fn lanes(a:&[Self])->&[f64]{
         // Complex<f64> is repr(C), with two consecutive f64 fields, re and im.
         // The returned slice borrows exactly the initialized input storage.
@@ -129,12 +148,80 @@ fn convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
     }
     scalar_convolve(src,dst,offsets,weights);
 }
+// Frequency-domain evaluation of the same finite, normalized Gaussian FIR.
+// The padded row contains all samples needed by the valid central outputs.
+// Circular convolution cannot wrap into that central interval.
+struct GaussianFftPlan{
+    n:usize,
+    forward:Arc<dyn Fft<f64>>,
+    inverse:Arc<dyn Fft<f64>>,
+    kernel:Vec<C>,
+    scratch_len:usize,
+}
+fn smooth_fft_len(min:usize)->usize{
+    (min..).find(|&n|{
+        let mut v=n;
+        for p in [2,3,5]{while v%p==0{v/=p;}}
+        v==1
+    }).expect("positive FFT length")
+}
+fn gaussian_fft_plan(w:usize,sigma:f64,weights:&[f64])->Arc<GaussianFftPlan>{
+    GAUSSIAN_PLANS.with(|cache|{
+        let key=(w,sigma.to_bits());
+        let mut cache=cache.borrow_mut();
+        if let Some(plan)=cache.get(&key){return plan.clone()}
+        let r=weights.len()/2;
+        let n=smooth_fft_len(w+2*r);
+        let mut planner=FftPlanner::<f64>::new();
+        let forward=planner.plan_fft_forward(n);
+        let inverse=planner.plan_fft_inverse(n);
+        let scratch_len=forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
+        let mut kernel=vec![C::default();n];
+        for (i,&weight) in weights.iter().enumerate(){
+            // The direct kernel correlates with taps at offsets i-r.
+            // Reversing offsets expresses that operation as convolution.
+            let k=(r as isize-i as isize).rem_euclid(n as isize) as usize;
+            kernel[k]=C::new(weight,0.0);
+        }
+        let mut scratch=vec![C::default();scratch_len];
+        forward.process_with_scratch(&mut kernel,&mut scratch);
+        for v in &mut kernel{*v/=n as f64;}
+        let plan=Arc::new(GaussianFftPlan{n,forward,inverse,kernel,scratch_len});
+        // Only a handful of fixed filter widths/sigmas are used by the engine.
+        // Keep the cache bounded even for internal tests with other geometries.
+        if cache.len()>=32{cache.clear();}
+        cache.insert(key,plan.clone());
+        plan
+    })
+}
+fn gaussian_fft<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,b:Boundary,weights:&[f64])->Vec<T>{
+    let plan=gaussian_fft_plan(s.w,sigma,weights);
+    let r=weights.len()/2;
+    let left:Vec<_>=(0..r).map(|i|index(i as isize-r as isize,s.w,b)).collect();
+    let right:Vec<_>=(0..r).map(|i|index(s.w as isize+i as isize,s.w,b)).collect();
+    let mut out=vec![T::default();s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w))
+        .for_each_init(||(vec![C::default();plan.n],vec![C::default();plan.scratch_len]),|(buf,scratch),(dst,row)|{
+            for (d,&i) in buf[..r].iter_mut().zip(&left){*d=row[i].to_complex();}
+            for (d,&v) in buf[r..r+s.w].iter_mut().zip(row){*d=v.to_complex();}
+            for (d,&i) in buf[r+s.w..s.w+2*r].iter_mut().zip(&right){*d=row[i].to_complex();}
+            buf[s.w+2*r..].fill(C::default());
+            plan.forward.process_with_scratch(buf,scratch);
+            for (v,&k) in buf.iter_mut().zip(&plan.kernel){*v*=k;}
+            plan.inverse.process_with_scratch(buf,scratch);
+            for (d,&v) in dst.iter_mut().zip(&buf[r..r+s.w]){*d=T::from_complex(v);}
+        });
+    out
+}
 pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Boundary)->Vec<T>{
     assert_eq!(a.len(),s.len());
     if sigma<=0.0 || s.len()==0 {return a.to_vec()}
     let radius=(4.0*sigma+0.5) as isize;
     let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
     let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
+    if !vertical && sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
+        return gaussian_fft(a,s,sigma,b,&weights);
+    }
     let r=radius as usize;
     let mut out=vec![T::default();s.len()];
     if vertical {
@@ -306,6 +393,24 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                 }
             }
         }
+    }
+    #[test] fn fft_gaussian_matches_fir(){
+        for s in [Shape{h:3,w:128},Shape{h:5,w:910},Shape{h:3,w:1135}]{
+            let real:Vec<_>=(0..s.len()).map(|i|((i*7919%65536) as f64-32768.0)).collect();
+            let complex:Vec<_>=real.iter().enumerate().map(|(i,&v)|C::new(v,real[(i*7+1)%real.len()])).collect();
+            for sigma in [8.0,11.0,12.0,14.0,15.0,17.0,19.0]{
+                for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
+                    let a=gaussian(&real,s,sigma,false,b);
+                    let z=with_fft_gaussian(true,||gaussian(&real,s,sigma,false,b));
+                    assert!(a.iter().zip(z).all(|(a,b)|(a-b).abs()<1e-8));
+                    let a=gaussian(&complex,s,sigma,false,b);
+                    let z=with_fft_gaussian(true,||gaussian(&complex,s,sigma,false,b));
+                    assert!(a.iter().zip(z).all(|(a,b)|(*a-b).norm()<1e-8));
+                }
+            }
+        }
+        // Verify that the experimental choice is restored after the scope.
+        assert!(!FFT_GAUSSIAN.with(Cell::get));
     }
     #[test] fn rowwise_phase_matches_reference(){
         let s=Shape{h:19,w:41};

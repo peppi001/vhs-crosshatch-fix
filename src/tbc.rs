@@ -221,6 +221,72 @@ pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Ben
     Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields),io_timing:if timing.fields==count{Some(timing)}else{None}})
 }
 
+#[derive(Clone,Copy,Debug,Default)]
+pub struct FftComparison {
+    pub fields:usize,
+    pub samples:u64,
+    pub changed:u64,
+    pub max_difference:u16,
+    pub squared_error:u128,
+    pub protected_changes:u64,
+}
+impl FftComparison{
+    fn merge(&mut self,other:Self){
+        self.fields+=other.fields;
+        self.samples+=other.samples;
+        self.changed+=other.changed;
+        self.max_difference=self.max_difference.max(other.max_difference);
+        self.squared_error+=other.squared_error;
+        self.protected_changes+=other.protected_changes;
+    }
+    pub fn rms(&self)->f64{(self.squared_error as f64/self.samples.max(1) as f64).sqrt()}
+}
+/// Compare both engines on the same real NTSC inputs without producing files.
+/// This is intentionally a separate operation from throughput benchmarking.
+pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    cancelled(stop)?;
+    let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
+    let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
+    let (g,fields)=load(&meta)?;
+    ensure!(g.system==System::NTSC,"FFT comparison requires NTSC input");
+    let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
+    for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
+    let end=count.min(fields.len());
+    ensure!(end>0,"Comparison requires at least one field");
+    let direct=Corrector::new(g.clone(),Options{fft_gaussian:false,..job.options})?;
+    let fft=Corrector::new(g.clone(),Options{fft_gaussian:true,..job.options})?;
+    let parallel=effective_parallel_fields(g.system,job.parallel_fields);
+    let mut reader=BatchReader::new(job,&chroma,g.samples(),0)?;
+    let mut total=FftComparison::default();
+    while reader.next<end {
+        let count=parallel.min(end-reader.next);
+        let batch=reader.read(count,stop)?;
+        let start=batch.start;
+        let results:Vec<Result<FftComparison>>=batch.fields.into_par_iter().enumerate().map(|(i,(y,c))|{
+            cancelled(stop)?;
+            crate::dsp::field_worker(||{
+                let m=&fields[start+i];
+                let a=direct.finish(&direct.prepare(&y,&c,m)?,&[]);
+                let b=fft.finish(&fft.prepare(&y,&c,m)?,&[]);
+                let mut stat=FftComparison{fields:1,samples:y.len() as u64,..Default::default()};
+                let (top,bottom)=g.bounds();
+                for (i,(&a,&b)) in a.iter().zip(&b).enumerate(){
+                    let d=a.abs_diff(b);
+                    if d!=0{stat.changed+=1;}
+                    stat.max_difference=stat.max_difference.max(d);
+                    stat.squared_error+=(d as u128)*(d as u128);
+                    if b!=y[i] {
+                        let r=i/g.width;let x=i%g.width;
+                        if r<top||r>=bottom||x<=g.x0||x>=g.x1||!crate::valid_row(m,r){stat.protected_changes+=1;}
+                    }
+                }
+                Ok(stat)
+            })
+        }).collect();
+        for r in results{total.merge(r?);}
+    }
+    Ok(total)
+}
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
     cancelled(stop)?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");

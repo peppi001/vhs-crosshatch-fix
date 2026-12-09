@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.6 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.7 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -18,6 +18,8 @@ Alpha.4 adds bounded NTSC field-level scheduling on the same Rayon pool, with or
 Alpha.5 extends SIMD convolution to all horizontal samples by padding each row with the original boundary convention. Row-major modulation, projection, edge calculation and NTSC correction avoid repeated per-sample division/remainder and reuse buffers for in-place operations. The exact filter arithmetic and f64 precision are retained. The test-only alpha.4 NTSC implementation remains a regression oracle; no recording is included. Real performance and reference footage validation are still required.
 
 Alpha.6 uses contiguous NTSC luma/chroma batch reads and bounded input prefetch on a dedicated I/O thread for concurrent fields. The CPU engine and ordered output are unchanged. `--sync-io` disables prefetch while keeping contiguous batch reads for comparison. Benchmarks report read/unpack duration, consumer input wait and filter batch wall time (overlapping, not additive); measured inputs are never prefetched during warm-up. PAL and single-field scheduling retain the original input path. Synthetic tests cover batch order, samples, warm-up accounting and consumer error handling.
+
+Alpha.7 adds an opt-in NTSC-only experimental FFT implementation of the same finite Gaussian FIR for long horizontal kernels (sigma >= 8). It uses the original coefficients and boundary extension, cached FFT plans and spectra, and reusable row scratch buffers. Short and vertical kernels still use direct FIR. Floating-point summation order differs; do not assume bit-exact output. The default engine remains unchanged. Use `--fft-gaussian` to benchmark and `--verify-fft-fields 50` to compare both outputs on private local input, reporting exact matches, maximum and RMS error in 16-bit sample units and protected-sample modifications. No video files are written by comparison or benchmark. Synthetic FFT tests cover boundary conditions, real/complex FIR tolerance and NTSC output differences.
 
 ## Build and run
 

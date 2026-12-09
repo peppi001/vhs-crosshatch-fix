@@ -24,6 +24,10 @@ struct Cli{
     #[arg(long,default_value_t=0)] parallel_fields:usize,
     /// Disable NTSC batch prefetch for an I/O comparison.
     #[arg(long)] sync_io:bool,
+    /// Experimental NTSC-only FFT implementation of long Gaussian FIR filters.
+    #[arg(long)] fft_gaussian:bool,
+    /// Compare direct and FFT NTSC outputs over N fields, without writing files.
+    #[arg(long,conflicts_with="benchmark_fields",value_parser=clap::value_parser!(u64).range(1..))] verify_fft_fields:Option<u64>,
     /// Benchmark N fields without writing output files.
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..))] benchmark_fields:Option<u64>,
     /// Unmeasured warm-up fields before benchmarking.
@@ -39,19 +43,28 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some(){bail!("Benchmark requires a TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.fft_gaussian{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
     let _=a.backend;
-    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5)}};
+    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian}};
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
+    if let Some(n)=a.verify_fft_fields {
+        let v=tbc::verify_fft(&job,&stop,usize::try_from(n)?)?;
+        println!("FFT comparison: {} fields | {} samples",v.fields,v.samples);
+        println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
+            100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
+        println!("Protected samples modified by FFT: {}",v.protected_changes);
+        return Ok(());
+    }
     if let Some(n)=a.benchmark_fields {
         let n=usize::try_from(n)?;
         let b=tbc::benchmark(&job,&stop,n,a.warmup)?;
         println!("Concurrent fields: {}",b.parallel_fields);
+        println!("Gaussian engine: {}",if a.fft_gaussian {"experimental FFT (long horizontal FIR)"} else {"direct FIR"});
         println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);
         println!("Benchmark: {:.3} fields/s | {:.2}x real time (includes input reads; no output writes)",b.fields as f64/b.seconds,b.fields as f64/b.seconds/b.field_rate);
         if let Some(t)=b.io_timing {

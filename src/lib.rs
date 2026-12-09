@@ -37,8 +37,8 @@ pub struct FieldMeta {
     #[serde(default, rename="dropOuts")] pub dropouts:Dropouts,
 }
 #[derive(Clone, Copy, Debug)]
-pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool}
-impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true}}}
+pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool}
+impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false}}}
 impl Options {pub fn validate(&self)->anyhow::Result<()> {
     anyhow::ensure!([self.ntsc_strength,self.ntsc_coherent,self.ntsc_residual].iter().all(|v|(0.0..=1.0).contains(v)),"NTSC strengths must be in 0..1");Ok(())
 }}
@@ -53,13 +53,13 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 pub struct Corrector {geometry:Geometry,options:Options}
 pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
-    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;Ok(Self{geometry,options})}
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;anyhow::ensure!(!options.fft_gaussian||geometry.system==System::NTSC,"Experimental FFT Gaussian is currently NTSC-only");Ok(Self{geometry,options})}
     pub fn geometry(&self)->&Geometry{&self.geometry}
     /// Prepare a field once. PAL temporal context may reuse this result.
     pub fn prepare(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<Prepared>{
         anyhow::ensure!(y.len()==self.geometry.samples()&&c.len()==y.len(),"Invalid field length");
         Ok(match self.geometry.system {
-            System::NTSC=>Prepared::Ntsc(ntsc::correct(y,c,meta,&self.geometry,self.options)),
+            System::NTSC=>Prepared::Ntsc(dsp::with_fft_gaussian(self.options.fft_gaussian,||ntsc::correct(y,c,meta,&self.geometry,self.options))),
             System::PAL=>Prepared::Pal(pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal))
         })
     }
