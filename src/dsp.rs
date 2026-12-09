@@ -397,6 +397,113 @@ impl MultiEnvelopePlan<2>{
         }
     }
 }
+// Combine reflected real high-pass and two finite modulated Gaussian
+// filters into two transfer functions. Reflecting the real high-pass
+// is equivalent to filtering the even extension of the input. The
+// modulation does not commute with reflection, so explicitly correct
+// the small set of boundary taps for which the carrier is reflected.
+pub(crate) struct CombinedTemporalPlan{
+    width:usize,x0:usize,x1:usize,pad:usize,n:usize,
+    forward:Arc<dyn Fft<f64>>,inverse:Arc<dyn Fft<f64>>,
+    kernels:[Vec<C>;2],carriers:[Vec<C>;2],
+    extension:Vec<usize>,low_weights:Vec<f64>,
+    edge_points:Vec<(usize,Vec<usize>)>,
+    edge_terms:[Vec<(usize,Vec<(usize,C)>)>;2],
+    scratch_len:usize,
+}
+pub(crate) struct CombinedTemporalScratch{
+    spectrum:Vec<C>,work:Vec<C>,fft:Vec<C>,edge_hp:Vec<f64>,
+}
+impl CombinedTemporalPlan{
+    pub(crate) fn new(width:usize,x0:usize,x1:usize,bands:[(f64,f64);2])->Self{
+        assert!(width>0&&x0<=x1&&x1<=width);
+        let gaussian_weights=|sigma:f64|{
+            let r=(4.0*sigma+0.5) as isize;
+            let mut w:Vec<_>=(-r..=r).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+            let sum:f64=w.iter().sum();for v in &mut w{*v/=sum;}w
+        };
+        let low_weights=gaussian_weights(18.0);
+        let lr=low_weights.len()/2;
+        let weights=bands.map(|(_,sigma)|gaussian_weights(sigma));
+        let pad=lr+weights.iter().map(|w|w.len()/2).max().unwrap();
+        let n=smooth_fft_len(width+2*pad);
+        let (forward,inverse)=PAL_FFT_PLANNER.with(|planner|{
+            let mut p=planner.borrow_mut();
+            (p.plan_fft_forward(n),p.plan_fft_inverse(n))
+        });
+        let scratch_len=forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
+        let mut scratch=vec![C::default();scratch_len];
+        let mut low=vec![C::default();n];
+        for (i,&w) in low_weights.iter().enumerate(){
+            low[(lr as isize-i as isize).rem_euclid(n as isize) as usize]=C::new(w,0.0);
+        }
+        forward.process_with_scratch(&mut low,&mut scratch);
+        let kernels=std::array::from_fn(|b|{
+            let mut k=vec![C::default();n];
+            let r=weights[b].len()/2;
+            for (i,&w) in weights[b].iter().enumerate(){
+                let j=i as isize-r as isize;
+                k[(-j).rem_euclid(n as isize) as usize]=C::from_polar(w,-std::f64::consts::TAU*bands[b].0*j as f64);
+            }
+            forward.process_with_scratch(&mut k,&mut scratch);
+            for (v,&l) in k.iter_mut().zip(&low){*v=*v*(C::new(1.0,0.0)-l)/n as f64;}
+            k
+        });
+        let carriers=bands.map(|(cycles,_)|carrier(width,cycles));
+        let extension=(- (pad as isize)..(width+pad) as isize).map(|i|index(i,width,Boundary::Reflect)).collect();
+        let mut edge_points=Vec::new();
+        let mut slots=vec![usize::MAX;width];
+        let edge_terms=std::array::from_fn(|b|{
+            let r=weights[b].len()/2;
+            let mut result=Vec::new();
+            for x in x0..x1{
+                if x>=r&&x+r<width{continue}
+                let mut terms=Vec::new();
+                for (i,&w) in weights[b].iter().enumerate(){
+                    let j=x as isize+i as isize-r as isize;
+                    if j>=0&&j<width as isize{continue}
+                    let p=index(j,width,Boundary::Reflect);
+                    if slots[p]==usize::MAX{
+                        slots[p]=edge_points.len();
+                        let indices=(- (lr as isize)..=lr as isize).map(|k|index(p as isize+k,width,Boundary::Reflect)).collect();
+                        edge_points.push((p,indices));
+                    }
+                    let unreflected=C::from_polar(1.0,-std::f64::consts::TAU*bands[b].0*j as f64);
+                    terms.push((slots[p],(carriers[b][p]-unreflected)*w));
+                }
+                result.push((x,terms));
+            }
+            result
+        });
+        Self{width,x0,x1,pad,n,forward,inverse,kernels,carriers,extension,low_weights,edge_points,edge_terms,scratch_len}
+    }
+    pub(crate) fn scratch(&self)->CombinedTemporalScratch{
+        CombinedTemporalScratch{spectrum:vec![C::default();self.n],work:vec![C::default();self.n],
+            fft:vec![C::default();self.scratch_len],edge_hp:vec![0.0;self.edge_points.len()]}
+    }
+    pub(crate) fn apply(&self,row:&[f64],a:&mut[C],b:&mut[C],s:&mut CombinedTemporalScratch){
+        assert_eq!(row.len(),self.width);assert_eq!(a.len(),self.width);assert_eq!(b.len(),self.width);
+        for (v,&i) in s.spectrum.iter_mut().zip(&self.extension){*v=C::new(row[i],0.0);}
+        s.spectrum[self.extension.len()..].fill(C::default());
+        self.forward.process_with_scratch(&mut s.spectrum,&mut s.fft);
+        for (v,(p,indices)) in s.edge_hp.iter_mut().zip(&self.edge_points){
+            let mut low=0.0;
+            for (&i,&w) in indices.iter().zip(&self.low_weights){low+=row[i]*w;}
+            *v=row[*p]-low;
+        }
+        for (band,dst) in [a,b].into_iter().enumerate(){
+            for ((v,&x),&k) in s.work.iter_mut().zip(&s.spectrum).zip(&self.kernels[band]){*v=x*k;}
+            self.inverse.process_with_scratch(&mut s.work,&mut s.fft);
+            let carr=&self.carriers[band];
+            for x in self.x0..self.x1{dst[x]=(s.work[self.pad+x]*carr[x])*2.0;}
+            for (x,terms) in &self.edge_terms[band]{
+                let mut correction=C::default();
+                for &(i,k) in terms{correction+=k*s.edge_hp[i];}
+                dst[*x]+=correction*2.0;
+            }
+        }
+    }
+}
 pub(crate) struct ComplexRowFilter {
     width:usize,radius:usize,weights:Vec<f64>,offsets:Vec<usize>,
     left:Vec<usize>,right:Vec<usize>,plan:Option<Arc<GaussianFftPlan>>,

@@ -716,7 +716,16 @@ fn shared_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usiz
             });
     (a,b)
 }
-pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool,shared_spatial:bool)->Prepared{
+fn combined_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
+    let plan=CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]);
+    let mut a=vec![C::default();s.len()];let mut b=vec![C::default();s.len()];
+    a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
+        .for_each_init(||plan.scratch(),|scratch,(r,((a,b),row))|{
+            if r>=top&&r<bottom{plan.apply(row,a,b,scratch);}
+        });
+    (a,b)
+}
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool,shared_temporal:bool,shared_spatial:bool,combined_temporal:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
@@ -754,7 +763,7 @@ pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,pa
     // These are estimates of the remaining temporal harmonics on the
     // unquantized spatial signal. Keep all neighboring active rows.
     let needed:Vec<_>=(0..s.h).map(|r|r>=top&&r<bottom).collect();
-    let (a,b)=if shared_temporal{shared_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1)}else{hp_envelope_rows(&spatial,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,Some(&needed))};
+    let (a,b)=if combined_temporal{combined_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1)}else if shared_temporal{shared_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1)}else{hp_envelope_rows(&spatial,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,Some(&needed))};
     let temporal_seconds=began.elapsed().as_secs_f64();
     Prepared{z:y.to_vec(),float_z:Some(spatial),temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es:[a,b]}),
         stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,temporal_seconds]}
@@ -1234,7 +1243,7 @@ mod unified_v6_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let p=prepare_v6(&y,&c,&m,&g,true,false,false,false);
+            let p=prepare_v6(&y,&c,&m,&g,true,false,false,false,false);
             let z=p.float_z.as_ref().unwrap();
             assert!(z.iter().all(|v|v.is_finite()));
             let sim=pair_similarity(&p,&p,2,&g,true);
@@ -1320,6 +1329,32 @@ mod shared_spatial_tests{
                     plan.nearest_band(i,&input,&mut actual,0,w,&mut scratch);
                     assert!(actual.iter().zip(&expected).all(|(a,b)|(*a-*b).norm()<1e-6));
                 }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod combined_temporal_tests{
+    use super::*;
+    #[test]
+    fn combined_highpass_and_envelope_preserve_reflected_edges(){
+        for s in [Shape{h:9,w:1135},Shape{h:10,w:1135},Shape{h:5,w:127},Shape{h:3,w:17}]{
+            let input:Vec<f64>=(0..s.len()).map(|i|(i*7919%65536) as f64+0.25*(i as f64).sin()).collect();
+            with_fft_gaussian(true,||{
+                let (a,b)=hp_envelope_rows(&input,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),true,None);
+                let (c,d)=combined_temporal_envelopes(&input,s,0,s.h,0,s.w);
+                for (x,y) in a.iter().zip(&c).chain(b.iter().zip(&d)){
+                    assert!((*x-*y).norm()<1e-6,"Combined temporal envelope error: {:?}",*x-*y);
+                }
+                let x0=if s.w==1135{185}else{1};
+                let x1=if s.w==1135{1107}else{s.w-1};
+                let (c,d)=combined_temporal_envelopes(&input,s,1,s.h-1,x0,x1);
+                for r in 1..s.h-1{for x in x0..x1{
+                    let i=r*s.w+x;
+                    assert!((a[i]-c[i]).norm()<1e-6);
+                    assert!((b[i]-d[i]).norm()<1e-6);
+                }}
             });
         }
     }
