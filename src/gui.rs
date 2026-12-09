@@ -19,7 +19,7 @@ impl App {
     fn start(&mut self){
         if self.input.trim().is_empty(){self.status="Select an input file.".into();return}
         self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();
-        let job=Job{input:PathBuf::from(self.input.trim()),output:if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))},chroma:None,metadata:None,parallel_fields:0,options:self.options};
+        let job=Job{input:PathBuf::from(self.input.trim()),output:if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))},chroma:None,metadata:None,parallel_fields:0,sync_io:false,options:self.options};
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
         std::thread::spawn(move||{
             let result=tbc::run(&job,&stop,|p|{let _=tx.send(Event::Progress(p));}).map_err(|e|format!("{e:#}"));

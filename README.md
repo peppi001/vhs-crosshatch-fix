@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.5 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.6 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -10,12 +10,14 @@ Phase-selective correction of periodic VHS luminance interference in PAL and NTS
 - NTSC R3: R2 and residual phase-selective correction ported to Rust.
 - CPU execution uses Rayon, RustFFT, and double-precision numerical primitives. Alpha.3 uses runtime-dispatched AVX Gaussian kernels on x86-64, a portable scalar fallback, and direct row-major vertical filtering; the original tap order and coefficients are retained. Synthetic tests compare against the alpha.2 scalar convolution. Real-footage performance and equivalence must still be measured. Intermediate rounding and FFT operation order differ from the original; bit-exact equivalence and performance have **not** been established.
 - Shared library, TBC adapter, CLI and egui desktop GUI.
-- CPU-only execution is the permanent design. `--threads N` selects the worker count (0 = automatic); `--benchmark-fields N --warmup N` measures the real streaming engine without output files. Asynchronous file I/O and Windows native chroma copy/offload remain to be ported; chroma currently uses a bounded buffered copy.
+- CPU-only execution is the permanent design. `--threads N` selects the worker count (0 = automatic); `--benchmark-fields N --warmup N` measures the real streaming engine without output files. NTSC input prefetch is implemented; asynchronous output, PAL prefetch and Windows native chroma copy/offload remain to be ported; chroma currently uses a bounded buffered copy.
 - CI builds Windows x64 and Linux x86-64 native candidates and runs synthetic tests. Real footage regression, CPU throughput and GUI runtime are separate release gates.
 
 Alpha.4 adds bounded NTSC field-level scheduling on the same Rayon pool, with ordered output, a separate benchmark warm-up boundary and no nested splitting inside field workers. `--parallel-fields 0` selects up to eight concurrent fields automatically, `1` retains the previous scheduling, and explicit values are limited to the worker count and 16. PAL scheduling remains unchanged. Disabled coherent-mode filtering and unused single-mode energy calculations are skipped, and edge square roots are reused without changing the filter formulas. A synthetic test compares field-worker output with intra-field output exactly. CPU scaling and real-footage equivalence still need verification.
 
 Alpha.5 extends SIMD convolution to all horizontal samples by padding each row with the original boundary convention. Row-major modulation, projection, edge calculation and NTSC correction avoid repeated per-sample division/remainder and reuse buffers for in-place operations. The exact filter arithmetic and f64 precision are retained. The test-only alpha.4 NTSC implementation remains a regression oracle; no recording is included. Real performance and reference footage validation are still required.
+
+Alpha.6 uses contiguous NTSC luma/chroma batch reads and bounded input prefetch on a dedicated I/O thread for concurrent fields. The CPU engine and ordered output are unchanged. `--sync-io` disables prefetch while keeping contiguous batch reads for comparison. Benchmarks report read/unpack duration, consumer input wait and filter batch wall time (overlapping, not additive); measured inputs are never prefetched during warm-up. PAL and single-field scheduling retain the original input path. Synthetic tests cover batch order, samples, warm-up accounting and consumer error handling.
 
 ## Build and run
 

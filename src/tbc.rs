@@ -3,7 +3,7 @@ use crate::{Corrector,FieldMeta,Geometry,Options,Prepared,System};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 use rayon::prelude::*;
-use std::{collections::BTreeMap,fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering},time::Instant};
+use std::{collections::BTreeMap,fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::{atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -12,7 +12,7 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options,pub parallel_fields:usize}
+pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options,pub parallel_fields:usize,pub sync_io:bool}
 #[derive(Clone,Debug)]
 pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
@@ -50,40 +50,131 @@ pub fn effective_parallel_fields(system:System,requested:usize)->usize{
     let workers=rayon::current_num_threads().max(1);
     if requested==0{workers.min(8)}else{requested.min(workers).min(16).max(1)}
 }
-fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+// A batch contains only raw samples; at most one future batch is read
+// while the current batch is processed. No extra CPU filtering threads.
+type RawField=(Vec<u16>,Vec<u16>);
+struct RawBatch {start:usize,fields:Vec<RawField>,read:Duration}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct IoTiming {
+    pub read_seconds:f64,
+    pub wait_seconds:f64,
+    pub filter_seconds:f64,
+    pub fields:usize,
+}
+struct BatchReader {
+    y:File,c:File,n:usize,next:usize,y_bytes:Vec<u8>,c_bytes:Vec<u8>,
+}
+impl BatchReader {
+    fn new(job:&Job,chroma:&Path,n:usize,start:usize)->Result<Self>{
+        let mut y=File::open(&job.input)?;
+        let mut c=File::open(chroma)?;
+        let offset=start as u64*n as u64*2;
+        y.seek(SeekFrom::Start(offset))?;
+        c.seek(SeekFrom::Start(offset))?;
+        Ok(Self{y,c,n,next:start,y_bytes:Vec::new(),c_bytes:Vec::new()})
+    }
+    fn read(&mut self,count:usize,stop:&AtomicBool)->Result<RawBatch>{
+        cancelled(stop)?;
+        let started=Instant::now();
+        let stride=self.n*2;
+        let size=count*stride;
+        self.y_bytes.resize(size,0);
+        self.c_bytes.resize(size,0);
+        self.y.read_exact(&mut self.y_bytes).with_context(||format!("Read luma batch at field {}",self.next+1))?;
+        cancelled(stop)?;
+        self.c.read_exact(&mut self.c_bytes).with_context(||format!("Read chroma batch at field {}",self.next+1))?;
+        cancelled(stop)?;
+        let fields=self.y_bytes.chunks_exact(stride).zip(self.c_bytes.chunks_exact(stride)).map(|(a,b)|{
+            let decode=|s:&[u8]|s.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect::<Vec<_>>();
+            (decode(a),decode(b))
+        }).collect();
+        let start=self.next;
+        self.next+=count;
+        Ok(RawBatch{start,fields,read:started.elapsed()})
+    }
+}
+fn filter_batch(engine:&Corrector,meta:&[FieldMeta],batch:RawBatch,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    let start=batch.start;
+    timing.read_seconds+=batch.read.as_secs_f64();
+    let began=Instant::now();
+    let results:Vec<Result<Vec<u16>>>=batch.fields.into_par_iter().enumerate().map(|(i,(y,c))|{
+        cancelled(stop)?;
+        crate::dsp::field_worker(||{
+            let p=engine.prepare(&y,&c,&meta[start+i])?;
+            Ok(engine.finish(&p,&[]))
+        })
+    }).collect();
+    timing.filter_seconds+=began.elapsed().as_secs_f64();
+    for (i,result) in results.into_iter().enumerate(){
+        cancelled(stop)?;
+        consume(start+i,result?)?;
+        timing.fields+=1;
+    }
+    Ok(())
+}
+fn ntsc_phase(engine:&Corrector,job:&Job,chroma:&Path,meta:&[FieldMeta],start:usize,end:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    if start==end{return Ok(())}
+    let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),start)?;
+    if job.sync_io {
+        while reader.next<end {
+            let count=parallel.min(end-reader.next);
+            let waited=Instant::now();
+            let batch=reader.read(count,stop)?;
+            timing.wait_seconds+=waited.elapsed().as_secs_f64();
+            filter_batch(engine,meta,batch,stop,timing,&mut consume)?;
+        }
+        return Ok(())
+    }
+    std::thread::scope(|scope|->Result<()>{
+        // Zero-capacity channel: one prepared batch may be held by the reader
+        // and one by the consumer. Dropping the receiver unblocks a failed job.
+        let (tx,rx)=mpsc::sync_channel::<RawBatch>(0);
+        let handle=scope.spawn(move||->Result<()>{
+            while reader.next<end {
+                let count=parallel.min(end-reader.next);
+                let batch=reader.read(count,stop)?;
+                if tx.send(batch).is_err(){break}
+            }
+            Ok(())
+        });
+        let result=(||->Result<()>{
+            let mut next=start;
+            while next<end {
+                cancelled(stop)?;
+                let waited=Instant::now();
+                let batch=rx.recv().context("Input reader stopped before completing the range")?;
+                timing.wait_seconds+=waited.elapsed().as_secs_f64();
+                ensure!(batch.start==next,"Input batches out of order");
+                next+=batch.fields.len();
+                filter_batch(engine,meta,batch,stop,timing,&mut consume)?;
+            }
+            Ok(())
+        })();
+        drop(rx);
+        let reader_result=handle.join().map_err(|_|anyhow::anyhow!("Input reader panicked"))?;
+        // Preserve the actual read error rather than a disconnected-channel
+        // message. Consumer errors still stop publication in the caller.
+        reader_result?;
+        result
+    })
+}
+fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let geometry=engine.geometry();
     let n=geometry.samples();let total=fields.len();
-    let mut y=BufReader::new(File::open(&job.input)?);let mut c=BufReader::new(File::open(chroma)?);
     let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
     if parallel>1 {
-        // NTSC fields have no temporal dependency. Read a bounded batch,
-        // compute independently on the existing pool, and consume in order.
-        // Do not cross the warm-up boundary in a benchmark.
-        let mut i=start;
-        while i<end {
-            cancelled(stop)?;
-            let limit=if i<batch_boundary{end.min(batch_boundary)}else{end};
-            let next=i.saturating_add(parallel).min(limit);
-            let mut batch=Vec::with_capacity(next-i);
-            for k in i..next {
-                cancelled(stop)?;
-                batch.push((k,read_field(&mut y,k,n)?,read_field(&mut c,k,n)?));
-            }
-            let results:Vec<Result<Vec<u16>>>=batch.into_par_iter().map(|(k,a,b)|{
-                cancelled(stop)?;
-                crate::dsp::field_worker(||{
-                    let p=engine.prepare(&a,&b,&fields[k])?;
-                    Ok(engine.finish(&p,&[]))
-                })
-            }).collect();
-            for (k,result) in (i..next).zip(results){
-                cancelled(stop)?;
-                consume(k,result?)?;
-            }
-            i=next;
+        // Keep the warm-up and measured phases separate: no measured input
+        // can be prefetched or filtered before the benchmark clock starts.
+        if start<batch_boundary && batch_boundary<end {
+            let mut warm=IoTiming::default();
+            ntsc_phase(engine,job,chroma,fields,start,batch_boundary,parallel,stop,&mut warm,&mut consume)?;
+            ntsc_phase(engine,job,chroma,fields,batch_boundary,end,parallel,stop,timing,&mut consume)?;
+        } else {
+            ntsc_phase(engine,job,chroma,fields,start,end,parallel,stop,timing,&mut consume)?;
         }
-        return Ok(());
+        return Ok(())
     }
+    let mut y=BufReader::new(File::open(&job.input)?);let mut c=BufReader::new(File::open(chroma)?);
     let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
         for i in start..end {
             cancelled(stop)?;
@@ -106,7 +197,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     Ok(())
 }
 #[derive(Debug)]
-pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64,pub parallel_fields:usize}
+pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64,pub parallel_fields:usize,pub io_timing:Option<IoTiming>}
 /// Benchmark the actual streaming engine, including input reads and PAL
 /// look-ahead, but without producing any TBC output or copying chroma.
 pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Benchmark>{
@@ -121,12 +212,13 @@ pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Ben
     let count=count.min(total-warmup);
     let engine=Corrector::new(geometry.clone(),job.options)?;
     let mut started=Instant::now();
-    process_range(&engine,job,&chroma,&fields,0,warmup+count,warmup,stop,|i,corrected|{
+    let mut timing=IoTiming::default();
+    process_range(&engine,job,&chroma,&fields,0,warmup+count,warmup,stop,&mut timing,|i,corrected|{
         std::hint::black_box(corrected);
         if i+1==warmup{started=Instant::now();}
         Ok(())
     })?;
-    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields)})
+    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields),io_timing:if timing.fields==count{Some(timing)}else{None}})
 }
 
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
@@ -153,7 +245,7 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let started=Instant::now();
     {
         let mut writer=BufWriter::with_capacity(2*n,y_stage.as_file_mut());
-        process_range(&engine,job,&chroma,&fields,0,total,0,stop,|i,corrected|{
+        process_range(&engine,job,&chroma,&fields,0,total,0,stop,&mut IoTiming::default(),|i,corrected|{
             let mut bytes=Vec::with_capacity(2*n);for v in corrected{bytes.extend_from_slice(&v.to_le_bytes());}
             writer.write_all(&bytes)?;
             progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
@@ -182,4 +274,45 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
         }
     }
     progress(Progress::Completed{output:output.clone()});Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_pipeline_preserves_order_and_warmup(){
+        let dir=tempfile::tempdir().unwrap();
+        let input=dir.path().join("input.tbc");
+        let chroma=dir.path().join("input_chroma.tbc");
+        let g=Geometry{system:System::NTSC,width:910,height:263,sample_rate:14318181.81818182,x0:134,x1:894};
+        let count=9;
+        let mut y=File::create(&input).unwrap();
+        let mut c=File::create(&chroma).unwrap();
+        for i in 0..count {
+            let samples:Vec<_>=(0..g.samples()).map(|x|((x+i*123)%65536) as u16).collect();
+            let bytes:Vec<_>=samples.iter().flat_map(|x|x.to_le_bytes()).collect();
+            y.write_all(&bytes).unwrap();
+            c.write_all(&bytes).unwrap();
+        }
+        drop((y,c));
+        let meta=vec![FieldMeta::default();count];
+        let stop=AtomicBool::new(false);
+        let options=Options{ntsc_strength:0.0,..Options::default()};
+        let engine=Corrector::new(g.clone(),options).unwrap();
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for sync_io in [false,true] {
+            let job=Job{input:input.clone(),chroma:Some(chroma.clone()),metadata:None,output:None,options,parallel_fields:3,sync_io};
+            let mut timing=IoTiming::default();
+            let mut seen=Vec::new();
+            pool.install(||process_range(&engine,&job,&chroma,&meta,0,count,4,&stop,&mut timing,|i,v|{
+                assert_eq!(v.len(),g.samples());
+                assert!(v.iter().enumerate().all(|(x,&s)|s==((x+i*123)%65536) as u16));
+                seen.push(i);Ok(())
+            })).unwrap();
+            assert_eq!(seen,(0..count).collect::<Vec<_>>());
+            assert_eq!(timing.fields,count-4);
+            let result=pool.install(||process_range(&engine,&job,&chroma,&meta,0,count,0,&stop,&mut IoTiming::default(),|_,_|anyhow::bail!("consumer error")));
+            assert_eq!(result.unwrap_err().to_string(),"consumer error");
+        }
+    }
 }
