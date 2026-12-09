@@ -229,10 +229,47 @@ fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool,fast:bool)->Vec<u16
     let taper=blur(&mask,s,1.2,3.0,N);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool)->Vec<u16>{
+// A row can receive a nonzero correction only if its geometric/dropout
+// gate and its chroma confidence are nonzero. Expand by the exact
+// vertical amplitude FIR radius (round(4*1.4)=6) and the circular
+// line-mode lag (+/-2). Full horizontal rows retain their original halo.
+fn phase_rows(ch:&[f64],m:&FieldMeta,g:&Geometry,threshold:f64)->Vec<bool>{
+    let s=g.shape();
+    let (top,bottom)=g.bounds();
+    let mut needed=vec![false;s.h];
+    for r in top..bottom{
+        if !valid_row(m,r){continue}
+        if !ch[r*s.w+g.x0+1..r*s.w+g.x1].iter().any(|&v|v>threshold){continue}
+        for delta in -6isize..=6{
+            let y=index(r as isize+delta,s.h,R);
+            needed[y]=true;
+            needed[(y+2)%s.h]=true;
+            needed[(y+s.h-2)%s.h]=true;
+        }
+    }
+    needed
+}
+fn masked_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Vec<C>{
+    let carr=carrier(s.w,cycles);
+    let filter=ComplexRowFilter::new(s.w,sigma,R);
+    let mut out=vec![C::default();s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+        .for_each_init(||(vec![C::default();s.w],filter.scratch()),|(row,scratch),(r,dst)|{
+            if !needed[r]{return}
+            for ((v,&a),&c) in row.iter_mut().zip(&input[r*s.w..(r+1)*s.w]).zip(&carr){*v=c*(a as f64);}
+            filter.apply(row,dst,scratch);
+            for v in dst{*v=*v*2.0;}
+        });
+    out
+}
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R);
-    let q=line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
+    let q=if sparse{
+        let needed=phase_rows(&chrom,m,g,3500.0);
+        if !needed.iter().any(|&v|v){return v.to_vec()}
+        line_mode(&masked_envelope(y,s,1.254/FS,9.0,&needed),s,2)
+    }else{line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2)};
     let amp=blur(&magnitudes(&q,fast),s,1.4,6.0,R);
     let gate:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect();
     let unit=map(&q,|v|*v/(magnitude(*v,fast)+1e-6));
@@ -265,8 +302,10 @@ struct V5RowScratch {
     hp:Vec<f64>,modulated:Vec<C>,packed:Vec<C>,packed_out:Vec<C>,
     low:ComplexRowScratch,first:ComplexRowScratch,second:Option<ComplexRowScratch>,
 }
-fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)>,packed:bool)->(Vec<C>,Vec<C>){
+fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)>,packed:bool,needed:Option<&[bool]>)->(Vec<C>,Vec<C>){
     assert_eq!(input.len(),s.len());
+    assert!(needed.map_or(true,|v|v.len()==s.h));
+    let wanted=|r:usize|needed.map_or(true,|v|v[r]);
     let low=ComplexRowFilter::new(s.w,18.0,R);
     let carr1=carrier(s.w,first.0);
     let filter1=ComplexRowFilter::new(s.w,first.1,R);
@@ -317,18 +356,22 @@ fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)
     if packed{
         let width=2*s.w;
         if second.is_some(){
-            a.par_chunks_mut(width).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(width)).zip(input.par_chunks(width))
-                .for_each_init(make_scratch,|scratch,((a,b),rows)|process_pair(scratch,rows,a,Some(b)));
+            a.par_chunks_mut(width).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(width)).zip(input.par_chunks(width)).enumerate()
+                .for_each_init(make_scratch,|scratch,(i,((a,b),rows))|{
+                    if wanted(i*2)||(rows.len()>s.w&&wanted(i*2+1)){process_pair(scratch,rows,a,Some(b));}
+                });
         }else{
-            a.par_chunks_mut(width).with_min_len(parallel_min_len()).zip(input.par_chunks(width))
-                .for_each_init(make_scratch,|scratch,(a,rows)|process_pair(scratch,rows,a,None));
+            a.par_chunks_mut(width).with_min_len(parallel_min_len()).zip(input.par_chunks(width)).enumerate()
+                .for_each_init(make_scratch,|scratch,(i,(a,rows))|{
+                    if wanted(i*2)||(rows.len()>s.w&&wanted(i*2+1)){process_pair(scratch,rows,a,None);}
+                });
         }
     }else if second.is_some(){
-        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w))
-            .for_each_init(make_scratch,|scratch,((a,b),row)|process(scratch,row,a,Some(b)));
+        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
+            .for_each_init(make_scratch,|scratch,(i,((a,b),row))|{if wanted(i){process(scratch,row,a,Some(b));}});
     }else{
-        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(input.par_chunks(s.w))
-            .for_each_init(make_scratch,|scratch,(a,row)|process(scratch,row,a,None));
+        a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(input.par_chunks(s.w)).enumerate()
+            .for_each_init(make_scratch,|scratch,(i,(a,row))|{if wanted(i){process(scratch,row,a,None);}});
     }
     (a,b)
 }
@@ -350,7 +393,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch,fast);
@@ -360,7 +403,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -368,26 +411,37 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let began=Instant::now();
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
     let ch=if fused_v5{
-        let (e,_)=hp_envelope_rows(c,s,(0.25,6.0),None,packed_hp);
+        let (e,_)=hp_envelope_rows(c,s,(0.25,6.0),None,packed_hp,None);
         blur(&magnitudes(&e,fast),s,1.2,5.0,R)
     }else{blur(&magnitudes(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R)};
-    let amp=if fused_v5{
-        let (e,_)=hp_envelope_rows(y,s,(1.254/FS,9.0),None,packed_hp);
+    let amp=if sparse{
+        let needed=phase_rows(&ch,m,g,4200.0);
+        if needed.iter().any(|&v|v){
+            let (e,_)=hp_envelope_rows(y,s,(1.254/FS,9.0),None,packed_hp,Some(&needed));
+            blur(&line_mode_magnitude(&e,s,2,fast),s,1.4,6.0,R)
+        }else{vec![0.0;s.len()]}
+    }else if fused_v5{
+        let (e,_)=hp_envelope_rows(y,s,(1.254/FS,9.0),None,packed_hp,None);
         blur(&line_mode_magnitude(&e,s,2,fast),s,1.4,6.0,R)
     }else{
         let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
         blur(&magnitudes(&q,fast),s,1.4,6.0,R)
     };
-    let weight=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
+    let weight:Vec<f64>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
     let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
+    let edge=if sparse&&weight.iter().all(|&v|v==0.0){vec![1.0;s.len()]}else{
     let gradient:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|{
         let r=i/s.w;let x=i%s.w;let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
         let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
         ((lo[r*s.w+h]-lo[r*s.w+l])/(h-l) as f64).abs()+0.55*((lo[b*s.w+x]-lo[t*s.w+x])/(b-t) as f64).abs()
     }).collect();
-    let edge=map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)));
+    map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)))};
     let es=if fused_v5{
-        let (a,b)=hp_envelope_rows(&z,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),packed_hp);
+        // Neighbor envelopes are needed even when this field's own
+        // gate is zero. Only globally inactive geometry rows are omitted.
+        let (top,bottom)=g.bounds();
+        let needed:Vec<_>=(0..s.h).map(|r|r>=top&&r<bottom).collect();
+        let (a,b)=hp_envelope_rows(&z,s,(1.881/FS,9.0),Some((3.135/FS,8.0)),packed_hp,if sparse{Some(&needed)}else{None});
         [a,b]
     }else{
         let hp=highpass(&f,s,18.0);
@@ -568,7 +622,7 @@ mod v5_row_tests{
             with_fft_gaussian(fft,||{
                 let hp=highpass(&real(&a),s,18.0);
                 for (first,second) in [((0.25,6.0),None),((1.254/FS,9.0),None),((1.881/FS,9.0),Some((3.135/FS,8.0)))]{
-                    let (p,q)=hp_envelope_rows(&a,s,first,second,false);
+                    let (p,q)=hp_envelope_rows(&a,s,first,second,false,None);
                     let expected=env(&hp,&carrier(s.w,first.0),s,first.1,R);
                     assert_eq!(p,expected);
                     assert_eq!(line_mode_magnitude(&p,s,2,false),mag(&line_mode(&expected,s,2)));
@@ -621,8 +675,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -638,8 +692,8 @@ mod packed_hp_tests{
         let a:Vec<u16>=(0..s.len()).map(|i|(i*7919%65536) as u16).collect();
         with_fft_gaussian(true,||{
             for (first,second) in [((0.25,6.0),None),((1.254/FS,9.0),None),((1.881/FS,9.0),Some((3.135/FS,8.0)))]{
-                let (p,q)=hp_envelope_rows(&a,s,first,second,false);
-                let (r,t)=hp_envelope_rows(&a,s,first,second,true);
+                let (p,q)=hp_envelope_rows(&a,s,first,second,false,None);
+                let (r,t)=hp_envelope_rows(&a,s,first,second,true,None);
                 assert_eq!(p.len(),r.len());assert_eq!(q.len(),t.len());
                 for (x,y) in p.iter().zip(&r).chain(q.iter().zip(&t)){
                     assert!((*x-*y).norm()<1e-7,"Packed highpass error: {:?}",*x-*y);
@@ -648,6 +702,34 @@ mod packed_hp_tests{
                 assert_eq!(&p[tail..],&r[tail..]);
                 if second.is_some(){assert_eq!(&q[tail..],&t[tail..]);}
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod sparse_phase_tests{
+    use super::*;
+    #[test]
+    fn sparse_phase_halo_preserves_active_rows(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(i*7919%65536) as u16).collect();
+        let mut ch=vec![0.0;s.len()];
+        for r in [23,100,309]{ch[r*s.w+200]=9000.0;}
+        let m=FieldMeta::default();
+        let needed=phase_rows(&ch,&m,&g,4200.0);
+        assert!(needed.iter().filter(|&&v|v).count()<s.h);
+        with_fft_gaussian(true,||{
+            let full=env(&real(&y),&carrier(s.w,1.254/FS),s,9.0,R);
+            let sparse=masked_envelope(&y,s,1.254/FS,9.0,&needed);
+            let a=blur(&mag(&line_mode(&full,s,2)),s,1.4,6.0,R);
+            let b=blur(&mag(&line_mode(&sparse,s,2)),s,1.4,6.0,R);
+            for r in [23,100,309]{assert_eq!(&a[r*s.w..(r+1)*s.w],&b[r*s.w..(r+1)*s.w]);}
+            let (full,_)=hp_envelope_rows(&y,s,(1.254/FS,9.0),None,true,None);
+            let (sparse,_)=hp_envelope_rows(&y,s,(1.254/FS,9.0),None,true,Some(&needed));
+            let a=blur(&line_mode_magnitude(&full,s,2,true),s,1.4,6.0,R);
+            let b=blur(&line_mode_magnitude(&sparse,s,2,true),s,1.4,6.0,R);
+            for r in [23,100,309]{assert_eq!(&a[r*s.w..(r+1)*s.w],&b[r*s.w..(r+1)*s.w]);}
         });
     }
 }
