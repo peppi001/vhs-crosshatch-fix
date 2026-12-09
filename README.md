@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.2 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.3 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -8,7 +8,7 @@ Phase-selective correction of periodic VHS luminance interference in PAL and NTS
 
 - PAL V5: FFT notch, horizontal harmonic subtraction, phase-tracked SOS filter and same-parity temporal stage ported to Rust.
 - NTSC R3: R2 and residual phase-selective correction ported to Rust.
-- CPU execution uses Rayon, RustFFT, and double-precision numerical primitives. Intermediate rounding and FFT operation order differ from the original; bit-exact equivalence and performance have **not** been established.
+- CPU execution uses Rayon, RustFFT, and double-precision numerical primitives. Alpha.3 uses runtime-dispatched AVX Gaussian kernels on x86-64, a portable scalar fallback, and direct row-major vertical filtering; the original tap order and coefficients are retained. Synthetic tests compare against the alpha.2 scalar convolution. Real-footage performance and equivalence must still be measured. Intermediate rounding and FFT operation order differ from the original; bit-exact equivalence and performance have **not** been established.
 - Shared library, TBC adapter, CLI and egui desktop GUI.
 - CPU-only execution is the permanent design. `--threads N` selects the worker count (0 = automatic); `--benchmark-fields N --warmup N` measures the real streaming engine without output files. Asynchronous file I/O and Windows native chroma copy/offload remain to be ported; chroma currently uses a bounded buffered copy.
 - CI builds Windows x64 and Linux x86-64 native candidates and runs synthetic tests. Real footage regression, CPU throughput and GUI runtime are separate release gates.

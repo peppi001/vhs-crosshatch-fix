@@ -28,44 +28,147 @@ pub fn zip<T: Sync,U: Sync,V: Send>(a:&[T], b:&[U], f:impl Fn(&T,&U)->V+Sync+Sen
 pub fn transpose<T: Copy+Send+Sync>(a:&[T], s:Shape)->Vec<T> {
     (0..s.len()).into_par_iter().map(|i|a[(i%s.h)*s.w+i/s.h]).collect()
 }
-pub fn gaussian<T>(a:&[T], s:Shape, sigma:f64, vertical:bool, b:Boundary)->Vec<T>
-where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
-    if sigma<=0.0 {return a.to_vec()}
-    if vertical {return transpose(&gaussian(&transpose(a,s),s.transpose(),sigma,false,b),s.transpose())}
+// Both supported sample types are represented as independent f64 lanes.
+pub trait GaussianSample: Copy + Default + Send + Sync + Add<Output=Self> + Mul<f64,Output=Self> {
+    const LANES: usize;
+    fn lanes(a: &[Self]) -> &[f64];
+    fn lanes_mut(a: &mut [Self]) -> &mut [f64];
+}
+impl GaussianSample for f64 {
+    const LANES: usize=1;
+    fn lanes(a:&[Self])->&[f64]{a}
+    fn lanes_mut(a:&mut [Self])->&mut [f64]{a}
+}
+impl GaussianSample for C {
+    const LANES: usize=2;
+    fn lanes(a:&[Self])->&[f64]{
+        // Complex<f64> is repr(C), with two consecutive f64 fields, re and im.
+        // The returned slice borrows exactly the initialized input storage.
+        unsafe {std::slice::from_raw_parts(a.as_ptr().cast::<f64>(),a.len()*2)}
+    }
+    fn lanes_mut(a:&mut [Self])->&mut [f64]{
+        // The exclusive borrow covers both components of every complex sample.
+        unsafe {std::slice::from_raw_parts_mut(a.as_mut_ptr().cast::<f64>(),a.len()*2)}
+    }
+}
+fn scalar_convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
+    let n=dst.len();
+    dst.fill(0.0);
+    for (&offset,&weight) in offsets.iter().zip(weights){
+        for (d,&v) in dst.iter_mut().zip(&src[offset..offset+n]){*d+=v*weight;}
+    }
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx")]
+unsafe fn avx_convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
+    use std::arch::x86_64::*;
+    let n=dst.len();
+    let mut x=0;
+    // Four independent accumulators hide add latency. Each lane retains the
+    // scalar left-to-right tap order; multiply and add are deliberately separate.
+    while n-x>=16 {
+        let mut a=_mm256_setzero_pd();
+        let mut b=_mm256_setzero_pd();
+        let mut c=_mm256_setzero_pd();
+        let mut d=_mm256_setzero_pd();
+        for (&offset,&weight) in offsets.iter().zip(weights){
+            let p=src.as_ptr().add(offset+x);
+            let k=_mm256_set1_pd(weight);
+            a=_mm256_add_pd(a,_mm256_mul_pd(_mm256_loadu_pd(p),k));
+            b=_mm256_add_pd(b,_mm256_mul_pd(_mm256_loadu_pd(p.add(4)),k));
+            c=_mm256_add_pd(c,_mm256_mul_pd(_mm256_loadu_pd(p.add(8)),k));
+            d=_mm256_add_pd(d,_mm256_mul_pd(_mm256_loadu_pd(p.add(12)),k));
+        }
+        let p=dst.as_mut_ptr().add(x);
+        _mm256_storeu_pd(p,a);_mm256_storeu_pd(p.add(4),b);
+        _mm256_storeu_pd(p.add(8),c);_mm256_storeu_pd(p.add(12),d);
+        x+=16;
+    }
+    while n-x>=4 {
+        let mut a=_mm256_setzero_pd();
+        for (&offset,&weight) in offsets.iter().zip(weights){
+            a=_mm256_add_pd(a,_mm256_mul_pd(_mm256_loadu_pd(src.as_ptr().add(offset+x)),_mm256_set1_pd(weight)));
+        }
+        _mm256_storeu_pd(dst.as_mut_ptr().add(x),a);
+        x+=4;
+    }
+    for i in x..n {
+        let mut v=0.0;
+        for (&offset,&weight) in offsets.iter().zip(weights){v+=src[offset+i]*weight;}
+        dst[i]=v;
+    }
+}
+fn convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
+    assert_eq!(offsets.len(),weights.len());
+    assert!(dst.len()<=src.len() && offsets.iter().all(|&o|o<=src.len()-dst.len()));
+    #[cfg(target_arch="x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // Runtime feature detection and the bounds checks above cover all
+        // unaligned loads and stores, including the final partial vector.
+        unsafe {avx_convolve(src,dst,offsets,weights);}
+        return;
+    }
+    scalar_convolve(src,dst,offsets,weights);
+}
+pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Boundary)->Vec<T>{
+    assert_eq!(a.len(),s.len());
+    if sigma<=0.0 || s.len()==0 {return a.to_vec()}
     let radius=(4.0*sigma+0.5) as isize;
     let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
-    let sum:f64=weights.iter().sum(); for v in &mut weights {*v/=sum;}
+    let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
     let r=radius as usize;
-    let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
-        if x>=r && x+r<s.w {Vec::new()} else {(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
-    }).collect();
     let mut out=vec![T::default();s.len()];
-    out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)| {
-        for (x,v) in dst.iter_mut().enumerate() {
-            let mut sum=T::default();
-            if x>=r && x+r<s.w {
-                // Contiguous taps in the interior; identical left-to-right
-                // accumulation, without indirect indexing for every tap.
-                for (&sample,&k) in row[x-r..=x+r].iter().zip(&weights) {sum=sum+sample*k;}
-            } else {
-                for (&i,&k) in lookup[x].iter().zip(&weights) {sum=sum+row[i]*k;}
+    if vertical {
+        // Read contiguous row segments directly, avoiding two full transposes.
+        // Reflected/nearest/mirrored indices retain the original tap order.
+        let offsets:Vec<Vec<usize>>=(0..s.h).map(|y|(-radius..=radius).map(|j|index(y as isize+j,s.h,b)*s.w*T::LANES).collect()).collect();
+        let src=T::lanes(a);
+        out.par_chunks_mut(s.w).zip(offsets.par_iter()).for_each(|(dst,offsets)|{
+            convolve(src,T::lanes_mut(dst),offsets,&weights);
+        });
+    }else{
+        let lo=r.min(s.w);
+        let hi=s.w.saturating_sub(r).max(lo);
+        let offsets:Vec<_>=(0..weights.len()).map(|j|j*T::LANES).collect();
+        let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
+            if (lo..hi).contains(&x){Vec::new()}else{(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
+        }).collect();
+        out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+            if hi>lo{convolve(T::lanes(row),T::lanes_mut(&mut dst[lo..hi]),&offsets,&weights);}
+            for x in (0..lo).chain(hi..s.w){
+                let mut sum=T::default();
+                for (&i,&k) in lookup[x].iter().zip(&weights){sum=sum+row[i]*k;}
+                dst[x]=sum;
             }
-            *v=sum;
-        }
-    }); out
+        });
+    }
+    out
 }
-pub fn blur<T>(a:&[T],s:Shape,sy:f64,sx:f64,b:Boundary)->Vec<T>
-where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
+pub fn blur<T:GaussianSample>(a:&[T],s:Shape,sy:f64,sx:f64,b:Boundary)->Vec<T>{
     gaussian(&gaussian(a,s,sy,true,b),s,sx,false,b)
 }
-pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64> {
+pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64>{
     let horizontal=|a:&[f64],s:Shape,r:usize| -> Vec<f64> {
-        (0..s.len()).into_par_iter().map(|i|{
-            let x=i%s.w; let row=i/s.w*s.w;
-            (x.saturating_sub(r)..=(x+r).min(s.w-1)).map(|j|a[row+j]).fold(f64::NEG_INFINITY,f64::max)
-        }).collect()
+        if r==0{return a.to_vec()}
+        let mut out=vec![0.0;s.len()];
+        out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+            for (x,v) in dst.iter_mut().enumerate(){
+                *v=row[x.saturating_sub(r)..=(x+r).min(s.w-1)].iter().copied().fold(f64::NEG_INFINITY,f64::max);
+            }
+        });
+        out
     };
-    let a=horizontal(a,s,hx); transpose(&horizontal(&transpose(&a,s),s.transpose(),hy),s.transpose())
+    let a=horizontal(a,s,hx);
+    if hy==0{return a}
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).enumerate().for_each(|(y,dst)|{
+        dst.fill(f64::NEG_INFINITY);
+        for r in y.saturating_sub(hy)..=(y+hy).min(s.h-1){
+            for (d,&v) in dst.iter_mut().zip(&a[r*s.w..(r+1)*s.w]){*d=d.max(v);}
+        }
+    });
+    out
 }
 pub fn smooth(v:f64)->f64 {let v=v.clamp(0.0,1.0); v*v*(3.0-2.0*v)}
 pub fn u16_round(v:f64)->u16 {v.clamp(0.0,65535.0).round_ties_even() as u16}
@@ -122,6 +225,80 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Preserve the alpha.2 convolution as the independent numerical oracle.
+    fn reference_gaussian<T>(a:&[T], s:Shape, sigma:f64, vertical:bool, b:Boundary)->Vec<T>
+where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
+    if sigma<=0.0 {return a.to_vec()}
+    if vertical {return transpose(&reference_gaussian(&transpose(a,s),s.transpose(),sigma,false,b),s.transpose())}
+    let radius=(4.0*sigma+0.5) as isize;
+    let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+    let sum:f64=weights.iter().sum(); for v in &mut weights {*v/=sum;}
+    let r=radius as usize;
+    let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
+        if x>=r && x+r<s.w {Vec::new()} else {(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
+    }).collect();
+    let mut out=vec![T::default();s.len()];
+    out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)| {
+        for (x,v) in dst.iter_mut().enumerate() {
+            let mut sum=T::default();
+            if x>=r && x+r<s.w {
+                // Contiguous taps in the interior; identical left-to-right
+                // accumulation, without indirect indexing for every tap.
+                for (&sample,&k) in row[x-r..=x+r].iter().zip(&weights) {sum=sum+sample*k;}
+            } else {
+                for (&i,&k) in lookup[x].iter().zip(&weights) {sum=sum+row[i]*k;}
+            }
+            *v=sum;
+        }
+    }); out
+}
+
+    #[test] fn gaussian_matches_reference(){
+        for s in [Shape{h:9,w:7},Shape{h:19,w:41},Shape{h:23,w:173}]{
+            let real:Vec<_>=(0..s.len()).map(|i|((i*73%997) as f64-498.0)/13.0).collect();
+            let complex:Vec<_>=real.iter().enumerate().map(|(i,&v)|C::new(v,real[(i*7+1)%real.len()])).collect();
+            for sigma in [0.65,2.2,17.0]{
+                for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
+                    for vertical in [false,true]{
+                        let x=gaussian(&real,s,sigma,vertical,b);
+                        let y=reference_gaussian(&real,s,sigma,vertical,b);
+                        assert!(x.iter().zip(y).all(|(a,b)|a.to_bits()==b.to_bits()));
+                        let x=gaussian(&complex,s,sigma,vertical,b);
+                        let y=reference_gaussian(&complex,s,sigma,vertical,b);
+                        assert!(x.iter().zip(y).all(|(a,b)|a.re.to_bits()==b.re.to_bits()&&a.im.to_bits()==b.im.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+    #[test] fn scalar_convolution_matches_dispatch(){
+        let src:Vec<_>=(0..173).map(|i|((i*23%71) as f64-35.0)/9.0).collect();
+        let offsets=[0,5,10,19,37];
+        let weights=[0.1,0.2,0.4,0.2,0.1];
+        for n in [1,3,4,7,15,16,19,32,63,119]{
+            let mut a=vec![0.0;n];let mut b=vec![0.0;n];
+            scalar_convolve(&src,&mut a,&offsets,&weights);
+            convolve(&src,&mut b,&offsets,&weights);
+            assert!(a.iter().zip(b).all(|(x,y)|x.to_bits()==y.to_bits()));
+        }
+    }
+    #[test] fn max_filter_matches_reference(){
+        let s=Shape{h:19,w:41};
+        let a:Vec<_>=(0..s.len()).map(|i|((i*73%997) as f64-498.0)/13.0).collect();
+        for (hy,hx) in [(0,0),(0,20),(1,4),(2,0),(25,50)]{
+            let expected:Vec<_>=(0..s.len()).map(|i|{
+                let y=i/s.w;let x=i%s.w;
+                let mut best=f64::NEG_INFINITY;
+                for r in y.saturating_sub(hy)..=(y+hy).min(s.h-1){
+                    for c in x.saturating_sub(hx)..=(x+hx).min(s.w-1){best=best.max(a[r*s.w+c]);}
+                }
+                best
+            }).collect();
+            assert_eq!(max_filter(&a,s,hy,hx),expected);
+        }
+    }
+
     #[test] fn boundaries(){assert_eq!(index(-1,5,Boundary::Reflect),0);assert_eq!(index(-1,5,Boundary::Mirror),1);assert_eq!(index(5,5,Boundary::Reflect),4);}
     #[test] fn constant_gauss(){let a=vec![42.0;30];let b=blur(&a,Shape{h:5,w:6},2.2,12.0,Boundary::Reflect);assert!(b.iter().all(|v|(v-42.0).abs()<1e-10));}
     #[test] fn phase_projection(){let s=Shape{h:48,w:4};let c=carrier(s.h,-0.25);let a:Vec<_>=(0..s.len()).map(|i|c[i/s.w]).collect();let p=project(&a,s,0.25);assert!((p[20*s.w]-a[20*s.w]).norm()<1e-10);}
