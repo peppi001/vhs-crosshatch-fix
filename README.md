@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.8 — CPU-only native Rust candidate, not a validated release.**
+**0.2.0-alpha.9 — CPU-only native Rust candidate, not a validated release.**
 
 Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
@@ -22,6 +22,8 @@ Alpha.6 uses contiguous NTSC luma/chroma batch reads and bounded input prefetch 
 Alpha.7 adds an opt-in NTSC-only experimental FFT implementation of the same finite Gaussian FIR for long horizontal kernels (sigma >= 8). It uses the original coefficients and boundary extension, cached FFT plans and spectra, and reusable row scratch buffers. Short and vertical kernels still use direct FIR. Floating-point summation order differs; do not assume bit-exact output. The default engine remains unchanged. Use `--fft-gaussian` to benchmark and `--verify-fft-fields 50` to compare both outputs on private local input, reporting exact matches, maximum and RMS error in 16-bit sample units and protected-sample modifications. No video files are written by comparison or benchmark. Synthetic FFT tests cover boundary conditions, real/complex FIR tolerance and NTSC output differences.
 
 Alpha.8 adds opt-in NTSC bounded complex magnitude via sqrt(re*re+im*im), still f64. The standard hypot-based path remains the default. Use `--fast-norm` with either FIR or FFT, and `--verify-fast-fields 50` (optionally with `--fft-gaussian`) to compare against direct FIR with standard magnitude. Concurrent NTSC benchmarks now report summed field elapsed times for chroma, R2 and R3 residual, excluding warm-up; these sums are not parallel wall-clock time or measured CPU time. Synthetic tests compare both fast magnitude and combined FFT/magnitude against the prior reference. The user's alpha.7 NTSC sample comparison reported zero differences across 50 fields; this is not proof of equivalence for all recordings.
+
+Alpha.9 adds opt-in symmetric Gaussian FIR (`--symmetric-fir`), combining exactly equal coefficient pairs and using AVX/FMA where supported. The original weights and boundaries remain unchanged; the floating-point summation order differs. With `--fft-gaussian`, long horizontal kernels still use FFT and the remaining FIR kernels use the symmetric implementation. Unsupported CPUs fall back to direct FIR. The existing `--verify-fast-fields N` comparison uses original direct FIR and standard magnitude as the reference and applies the selected symmetric/FFT options plus fast magnitude to the candidate. Default processing remains unchanged. The alpha.8 combined experiment matched 47,866,000 samples exactly in the user's 200-field test; this does not establish equivalence for all input.
 
 ## Build and run
 

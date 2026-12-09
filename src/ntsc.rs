@@ -233,6 +233,10 @@ mod tests {
             assert!(fast.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
             let combined=pool.install(||with_fft_gaussian(true,||correct(&y,&c,&m,&g,Options{fast_norm:true,..o})));
             assert!(combined.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
+            for fft in [false,true]{
+                let symmetric=pool.install(||with_symmetric_fir(true,||with_fft_gaussian(fft,||correct(&y,&c,&m,&g,Options{fast_norm:true,..o}))));
+                assert!(symmetric.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
+            }
         }
     }
 }

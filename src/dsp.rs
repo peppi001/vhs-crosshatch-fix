@@ -9,6 +9,7 @@ use std::cell::Cell;
 thread_local! {
     static FIELD_WORKER: Cell<bool> = const { Cell::new(false) };
     static FFT_GAUSSIAN: Cell<bool> = const { Cell::new(false) };
+    static SYMMETRIC_FIR: Cell<bool> = const { Cell::new(false) };
     static GAUSSIAN_PLANS: RefCell<HashMap<(usize,u64),Arc<GaussianFftPlan>>> = RefCell::new(HashMap::new());
 }
 // Disable splitting of indexed Rayon primitives when a field itself is a
@@ -28,6 +29,15 @@ pub(crate) fn field_worker<T>(f: impl FnOnce() -> T) -> T {
 // The choice is scoped to the field, not a process-wide setting.
 pub(crate) fn with_fft_gaussian<T>(enabled:bool,f:impl FnOnce()->T)->T{
     FFT_GAUSSIAN.with(|flag|{
+        struct Reset<'a>(&'a Cell<bool>,bool);
+        impl Drop for Reset<'_>{fn drop(&mut self){self.0.set(self.1);}}
+        let _reset=Reset(flag,flag.replace(enabled));
+        f()
+    })
+}
+
+pub(crate) fn with_symmetric_fir<T>(enabled:bool,f:impl FnOnce()->T)->T{
+    SYMMETRIC_FIR.with(|flag|{
         struct Reset<'a>(&'a Cell<bool>,bool);
         impl Drop for Reset<'_>{fn drop(&mut self){self.0.set(self.1);}}
         let _reset=Reset(flag,flag.replace(enabled));
@@ -148,6 +158,73 @@ fn convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
     }
     scalar_convolve(src,dst,offsets,weights);
 }
+// Exploit the symmetry of the exact Gaussian coefficients. Pair addition
+// and fused multiply-add change rounding order, so this is opt-in.
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx,fma")]
+unsafe fn symmetric_avx(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64]){
+    use std::arch::x86_64::*;
+    let n=dst.len();
+    let r=weights.len()/2;
+    let mut x=0;
+    while n-x>=16{
+        let mut a=_mm256_setzero_pd();
+        let mut b=_mm256_setzero_pd();
+        let mut c=_mm256_setzero_pd();
+        let mut d=_mm256_setzero_pd();
+        for j in 0..r{
+            let p=src.as_ptr().add(offsets[j]+x);
+            let q=src.as_ptr().add(offsets[2*r-j]+x);
+            let k=_mm256_set1_pd(weights[j]);
+            a=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p),_mm256_loadu_pd(q)),k,a);
+            b=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(4)),_mm256_loadu_pd(q.add(4))),k,b);
+            c=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(8)),_mm256_loadu_pd(q.add(8))),k,c);
+            d=_mm256_fmadd_pd(_mm256_add_pd(_mm256_loadu_pd(p.add(12)),_mm256_loadu_pd(q.add(12))),k,d);
+        }
+        let p=src.as_ptr().add(offsets[r]+x);
+        let k=_mm256_set1_pd(weights[r]);
+        a=_mm256_fmadd_pd(_mm256_loadu_pd(p),k,a);
+        b=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(4)),k,b);
+        c=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(8)),k,c);
+        d=_mm256_fmadd_pd(_mm256_loadu_pd(p.add(12)),k,d);
+        let q=dst.as_mut_ptr().add(x);
+        _mm256_storeu_pd(q,a);_mm256_storeu_pd(q.add(4),b);
+        _mm256_storeu_pd(q.add(8),c);_mm256_storeu_pd(q.add(12),d);
+        x+=16;
+    }
+    while n-x>=4{
+        let mut a=_mm256_setzero_pd();
+        for j in 0..r{
+            let p=_mm256_loadu_pd(src.as_ptr().add(offsets[j]+x));
+            let q=_mm256_loadu_pd(src.as_ptr().add(offsets[2*r-j]+x));
+            a=_mm256_fmadd_pd(_mm256_add_pd(p,q),_mm256_set1_pd(weights[j]),a);
+        }
+        a=_mm256_fmadd_pd(_mm256_loadu_pd(src.as_ptr().add(offsets[r]+x)),_mm256_set1_pd(weights[r]),a);
+        _mm256_storeu_pd(dst.as_mut_ptr().add(x),a);
+        x+=4;
+    }
+    for i in x..n{
+        let mut v=0.0;
+        for j in 0..r{
+            v=(src[offsets[j]+i]+src[offsets[2*r-j]+i]).mul_add(weights[j],v);
+        }
+        dst[i]=src[offsets[r]+i].mul_add(weights[r],v);
+    }
+}
+fn gaussian_convolve(src:&[f64],dst:&mut [f64],offsets:&[usize],weights:&[f64],symmetric:bool){
+    #[cfg(target_arch="x86_64")]
+    if symmetric && std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma"){
+        assert_eq!(offsets.len(),weights.len());
+        assert!(weights.len()%2==1);
+        assert!(dst.len()<=src.len() && offsets.iter().all(|&o|o<=src.len()-dst.len()));
+        // The caller has checked coefficient symmetry. All SIMD accesses
+        // are within the source and destination bounds checked above.
+        unsafe{symmetric_avx(src,dst,offsets,weights);}
+        return;
+    }
+    let _=symmetric;
+    convolve(src,dst,offsets,weights);
+}
 // Frequency-domain evaluation of the same finite, normalized Gaussian FIR.
 // The padded row contains all samples needed by the valid central outputs.
 // Circular convolution cannot wrap into that central interval.
@@ -222,6 +299,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
     if !vertical && sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
         return gaussian_fft(a,s,sigma,b,&weights);
     }
+    let symmetric=SYMMETRIC_FIR.with(Cell::get) && weights.iter().zip(weights.iter().rev()).all(|(a,b)|a.to_bits()==b.to_bits());
     let r=radius as usize;
     let mut out=vec![T::default();s.len()];
     if vertical {
@@ -230,7 +308,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
         let offsets:Vec<Vec<usize>>=(0..s.h).map(|y|(-radius..=radius).map(|j|index(y as isize+j,s.h,b)*s.w*T::LANES).collect()).collect();
         let src=T::lanes(a);
         out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(offsets.par_iter().with_min_len(parallel_min_len())).for_each(|(dst,offsets)|{
-            convolve(src,T::lanes_mut(dst),offsets,&weights);
+            gaussian_convolve(src,T::lanes_mut(dst),offsets,&weights,symmetric);
         });
     }else{
         // Pad each row once, then use the same SIMD kernel for every output
@@ -244,7 +322,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
                 for (d,&i) in padded[..r].iter_mut().zip(&left){*d=row[i];}
                 padded[r..r+s.w].copy_from_slice(row);
                 for (d,&i) in padded[r+s.w..].iter_mut().zip(&right){*d=row[i];}
-                convolve(T::lanes(padded),T::lanes_mut(dst),&offsets,&weights);
+                gaussian_convolve(T::lanes(padded),T::lanes_mut(dst),&offsets,&weights,symmetric);
             });
     }
     out
@@ -393,6 +471,25 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
                 }
             }
         }
+    }
+    #[test] fn symmetric_fir_matches_direct(){
+        for s in [Shape{h:9,w:7},Shape{h:23,w:173},Shape{h:23,w:910}]{
+            let a:Vec<_>=(0..s.len()).map(|i|(i*7919%65536) as f64-32768.0).collect();
+            let c:Vec<_>=a.iter().enumerate().map(|(i,&v)|C::new(v,a[(i*7+1)%a.len()])).collect();
+            for sigma in [0.65,2.2,6.0,11.0,14.0,17.0]{
+                for b in [Boundary::Reflect,Boundary::Nearest,Boundary::Mirror]{
+                    for vertical in [false,true]{
+                        let expected=gaussian(&a,s,sigma,vertical,b);
+                        let actual=with_symmetric_fir(true,||gaussian(&a,s,sigma,vertical,b));
+                        assert!(expected.iter().zip(actual).all(|(a,b)|(a-b).abs()<1e-8));
+                        let expected=gaussian(&c,s,sigma,vertical,b);
+                        let actual=with_symmetric_fir(true,||gaussian(&c,s,sigma,vertical,b));
+                        assert!(expected.iter().zip(actual).all(|(a,b)|(*a-b).norm()<1e-8));
+                    }
+                }
+            }
+        }
+        assert!(!SYMMETRIC_FIR.with(Cell::get));
     }
     #[test] fn fft_gaussian_matches_fir(){
         for s in [Shape{h:3,w:128},Shape{h:5,w:910},Shape{h:3,w:1135}]{

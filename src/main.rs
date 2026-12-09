@@ -28,7 +28,9 @@ struct Cli{
     #[arg(long)] fft_gaussian:bool,
     /// Experimental bounded-input complex magnitude using sqrt(re*re+im*im).
     #[arg(long)] fast_norm:bool,
-    /// Compare standard direct filtering with fast norm (and optional FFT) over N fields.
+    /// Experimental symmetric Gaussian FIR with AVX/FMA (falls back to direct FIR).
+    #[arg(long)] symmetric_fir:bool,
+    /// Compare standard direct filtering with fast norm and selected Gaussian options over N fields.
     #[arg(long,conflicts_with_all=["benchmark_fields","verify_fft_fields"],value_parser=clap::value_parser!(u64).range(1..))] verify_fast_fields:Option<u64>,
     /// Compare direct and FFT NTSC outputs over N fields, without writing files.
     #[arg(long,conflicts_with="benchmark_fields",value_parser=clap::value_parser!(u64).range(1..))] verify_fft_fields:Option<u64>,
@@ -47,12 +49,12 @@ fn run()->Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
     }
     if a.gui||a.input.is_none(){
-        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
+        if a.benchmark_fields.is_some()||a.verify_fft_fields.is_some()||a.verify_fast_fields.is_some()||a.fft_gaussian||a.fast_norm||a.symmetric_fir{bail!("Benchmark and experimental FFT options require a CLI TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
     let _=a.backend;
-    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm}};
+    let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,parallel_fields:a.parallel_fields,sync_io:a.sync_io,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5),fft_gaussian:a.fft_gaussian,fast_norm:a.fast_norm,symmetric_fir:a.symmetric_fir}};
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
@@ -61,7 +63,7 @@ fn run()->Result<()> {
         let n=usize::try_from(n)?;
         let v=if fast{tbc::verify_fast(&job,&stop,n)?}else{tbc::verify_fft(&job,&stop,n)?};
         println!("{} comparison: {} fields | {} samples",if fast{"Fast norm"}else{"FFT"},v.fields,v.samples);
-        if fast{println!("Reference: direct FIR + standard norm | Candidate: {} + fast norm",if a.fft_gaussian{"FFT"}else{"direct FIR"});}
+        if fast{println!("Reference: direct FIR + standard norm | Candidate: {} + fast norm | Symmetric FIR: {}",if a.fft_gaussian{"FFT"}else{"direct FIR"},a.symmetric_fir);}
         println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
             100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
         println!("Protected samples modified by candidate: {}",v.protected_changes);
@@ -72,6 +74,7 @@ fn run()->Result<()> {
         let b=tbc::benchmark(&job,&stop,n,a.warmup)?;
         println!("Concurrent fields: {}",b.parallel_fields);
         println!("Gaussian engine: {}",if a.fft_gaussian {"experimental FFT (long horizontal FIR)"} else {"direct FIR"});
+        println!("Symmetric FIR: {}",if a.symmetric_fir{"requested (AVX/FMA when available)"}else{"off"});
         println!("Complex magnitude: {}",if a.fast_norm{"experimental sqrt(re*re+im*im)"}else{"standard hypot"});
         println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);
         println!("Benchmark: {:.3} fields/s | {:.2}x real time (includes input reads; no output writes)",b.fields as f64/b.seconds,b.fields as f64/b.seconds/b.field_rate);

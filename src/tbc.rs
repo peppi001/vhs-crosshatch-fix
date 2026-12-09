@@ -250,7 +250,7 @@ pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     compare_engines(job,stop,count,Options{fft_gaussian:false,..job.options},Options{fft_gaussian:true,..job.options})
 }
 pub fn verify_fast(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
-    compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,..job.options},Options{fast_norm:true,..job.options})
+    compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,symmetric_fir:false,..job.options},Options{fast_norm:true,..job.options})
 }
 fn compare_engines(job:&Job,stop:&AtomicBool,count:usize,reference:Options,candidate:Options)->Result<FftComparison>{
     cancelled(stop)?;
