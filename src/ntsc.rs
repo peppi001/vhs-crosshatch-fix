@@ -1,0 +1,81 @@
+//! R2 phase-mode correction followed by R3 residual correction.
+use super::{gate,FieldMeta,Geometry,Options};
+use crate::dsp::*;
+use rayon::prelude::*;
+use num_complex::Complex64 as C;
+const R:Boundary=Boundary::Reflect;
+fn chroma(c:&[u16],s:Shape)->Vec<f64>{
+    let a=map(c,|&v|v as f64-32767.0);
+    blur(&mag(&env(&a,&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R)
+}
+fn edges(a:&[f64],s:Shape)->Vec<f64>{
+    let lo=blur(a,s,0.8,7.0,R);
+    let delta:Vec<_>=(0..s.len()).into_par_iter().map(|i|{
+        let r=i/s.w;let x=i%s.w;
+        (lo[i]-lo[r*s.w+(x+s.w-1)%s.w]).abs()+(lo[i]-lo[((r+s.h-1)%s.h)*s.w+x]).abs()
+    }).collect();
+    max_filter(&blur(&delta,s,1.0,2.0,R),s,1,4)
+}
+fn apply(y:&[u16],corr:&[f64],cg:&[f64],g:&Geometry,m:&FieldMeta,strength:f64)->Vec<u16>{
+    let (top,bottom)=g.bounds();
+    y.par_iter().enumerate().map(|(i,&v)|{
+        let r=i/g.width;let w=gate(g,m,i);
+        if w==0.0{return v}
+        let taper=((r-top).min(bottom-1-r) as f64/5.0).min(1.0);
+        u16_round(v as f64-strength*w*cg[i]*taper*corr[i])
+    }).collect()
+}
+fn r2(y:&[u16],ch:&[f64],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
+    let s=g.shape();let a=real(y);
+    let cg=map(ch,|v|smooth((v-2500.0)/6500.0));
+    let edge=edges(&a,s);
+    let eg=map(&edge,|v|1.0/(1.0+(v/420.0).powi(2)));
+    let coherent=map(&max_filter(&edge,s,0,20),|v|1.0/(1.0+(v/250.0).powi(2)));
+    let hp=highpass(&a,s,14.0);
+    let mut corr=vec![0.0;s.len()];
+    let modes1=[(0.0,0.85,180.0),(0.25,0.85,65.0),(-0.25,0.85,65.0)];
+    let modes2=[(0.5,0.99,80.0),(0.0,0.75,160.0)];
+    for (h,sigma,modes) in [(1,17.0,&modes1[..]),(2,15.0,&modes2[..])] {
+        let carr=carrier(s.w,40.0*h as f64/s.w as f64);
+        let q=env(&hp,&carr,s,sigma,R);
+        let mag=gaussian(&mag(&q),s,2.2,true,R);
+        for &(mode,gain,threshold) in modes {
+            if mode==0.0&&o.ntsc_coherent==0.0{continue}
+            let e=project(&q,s,mode);
+            corr.par_iter_mut().enumerate().for_each(|(i,v)|{
+                let amp=e[i].norm();
+                let mut w=smooth((amp/(mag[i]+1e-6)-0.50)/0.35)*smooth((amp-threshold)/threshold);
+                w*=if mode==0.0{coherent[i]*o.ntsc_coherent}else{eg[i].sqrt()};
+                *v+=gain*w*(e[i]*carr[i%s.w].conj()).re;
+            });
+        }
+    } apply(y,&corr,&cg,g,m,o.ntsc_strength)
+}
+pub(super) fn correct(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
+    if o.ntsc_strength==0.0{return y.to_vec()}
+    let s=g.shape();let ch=chroma(c,s);let base=r2(y,&ch,m,g,o);
+    if o.ntsc_residual==0.0{return base}
+    let a=real(&base);let cg=map(&ch,|v|smooth((v-1800.0)/4500.0));
+    let eg=map(&edges(&a,s),|v|1.0/(1.0+(v/650.0).powi(2)));
+    let hp=highpass(&a,s,14.0);let mut corr=vec![0.0;s.len()];
+    let (top,bottom)=g.bounds();
+    for (h,sigma,modes) in [(1,12.0,&[-0.25,0.25][..]),(2,11.0,&[0.5][..])] {
+        let carr=carrier(s.w,40.0*h as f64/s.w as f64);
+        let q=env(&hp,&carr,s,sigma,R);let q=zip(&q,&gaussian(&q,s,2.2,true,R),|a,b|*a-*b);
+        let mag=gaussian(&mag(&q),s,2.2,true,R);
+        let es:Vec<Vec<C>>=modes.iter().map(|&mode|project(&q,s,mode)).collect();
+        let energies:Vec<f64>=es.iter().map(|e|{
+            let sum:f64=(top..bottom).map(|r|(g.x0..g.x1).map(|x|{let i=r*s.w+x;(e[i].norm()*cg[i]).powi(2)}).sum::<f64>()).sum();
+            sum/((bottom-top)*(g.x1-g.x0)) as f64
+        }).collect();
+        for (k,e) in es.iter().enumerate(){
+            let ratio=if modes.len()==2{smooth((energies[k]/(energies[1-k]+1e-6)-0.8)/0.8)}else{1.0};
+            corr.par_iter_mut().enumerate().for_each(|(i,v)|{
+                let amp=e[i].norm();
+                let w=smooth((amp/(mag[i]+1e-6)-0.35)/0.40)*smooth((amp-22.0)/65.0)*ratio;
+                *v+=0.98*w*eg[i].sqrt()*(e[i]*carr[i%s.w].conj()).re;
+            });
+        }
+    }
+    apply(&base,&corr,&cg,g,m,o.ntsc_strength*o.ntsc_residual)
+}

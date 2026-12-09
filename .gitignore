@@ -1,9 +1,7 @@
-__pycache__/
-*.py[cod]
-.venv/
-build/
-dist/
+/target/
 *.tbc
 *.tbc.json
 *.flac
-.vhs_fix_*/
+*.rf
+*.zip
+*.tar.gz

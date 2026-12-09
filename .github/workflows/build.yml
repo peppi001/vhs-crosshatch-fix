@@ -1,11 +1,6 @@
-name: Candidate portable builds
+name: Native Rust builds
 on:
   workflow_dispatch:
-    inputs:
-      cuda_artifact:
-        description: "Upload CUDA candidate (only after redistribution review)"
-        type: boolean
-        default: false
   push:
     branches: [main]
   pull_request:
@@ -16,46 +11,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04]
-        variant: [cpu, cuda]
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: ubuntu-22.04
+            platform: linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Install build dependencies
-        run: python -m pip install -r requirements-build.txt
-      - name: Install CUDA build dependencies
-        if: matrix.variant == 'cuda'
-        run: python -m pip install -r requirements-cuda.txt
-      - name: Source smoke test
-        run: python tests/smoke.py --command python app.py
-      - name: Build CPU bundle
-        if: matrix.variant == 'cpu'
-        run: python build.py
-      - name: Build CUDA candidate bundle
-        if: matrix.variant == 'cuda'
-        run: python build.py --cuda
-      - name: Frozen CPU-path smoke test (Windows)
-        if: runner.os == 'Windows'
-        run: python tests/smoke.py --command dist/${{ matrix.variant }}/vhs-crosshatch-fix/vhs-crosshatch-fix.exe
-      - name: Frozen CPU-path smoke test (Linux)
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI build dependencies
         if: runner.os == 'Linux'
-        run: python tests/smoke.py --command dist/${{ matrix.variant }}/vhs-crosshatch-fix/vhs-crosshatch-fix
-      - name: Package portable folder (Windows)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Test native CPU filtering
+        run: cargo test --release --no-default-features -- --nocapture
+      - name: Build native CLI and GUI
+        run: cargo build --release
+      - name: Check CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "dist/${{ matrix.variant }}/vhs-crosshatch-fix" -DestinationPath "vhs-crosshatch-fix-windows-x64-${{ matrix.variant }}.zip"
-      - name: Package portable folder (Linux)
+        run: |
+          & target/release/vhs-crosshatch-fix.exe --version
+          & target/release/vhs-crosshatch-fix.exe --help
+      - name: Check CLI (Linux)
         if: runner.os == 'Linux'
-        run: tar -czf "vhs-crosshatch-fix-linux-x86_64-${{ matrix.variant }}.tar.gz" -C "dist/${{ matrix.variant }}" vhs-crosshatch-fix
-      - name: Upload candidate artifact
-        if: matrix.variant == 'cpu' || (github.event_name == 'workflow_dispatch' && inputs.cuda_artifact == true)
-        uses: actions/upload-artifact@v4
+        run: |
+          target/release/vhs-crosshatch-fix --version
+          target/release/vhs-crosshatch-fix --help
+      - name: Package native executable (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Item target/release/vhs-crosshatch-fix.exe | Select-Object Name,Length
+          Compress-Archive -Path target/release/vhs-crosshatch-fix.exe,README.md -DestinationPath vhs-crosshatch-fix-windows-x64.zip
+      - name: Package native executable (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ls -lh target/release/vhs-crosshatch-fix
+          tar -czf vhs-crosshatch-fix-linux-x86_64.tar.gz -C target/release vhs-crosshatch-fix -C ../.. README.md
+      - uses: actions/upload-artifact@v4
         with:
-          name: vhs-crosshatch-fix-${{ matrix.os }}-${{ matrix.variant }}
+          name: vhs-crosshatch-fix-${{ matrix.platform }}-rust
           path: |
             vhs-crosshatch-fix-*.zip
             vhs-crosshatch-fix-*.tar.gz
-      # No automatic public release. GPU hardware validation remains required.

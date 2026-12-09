@@ -1,0 +1,125 @@
+//! PAL V5: FFT notch, horizontal harmonic subtraction, phase-tracked IIR,
+//! and same-parity temporal correction. Coefficients from the accepted V5.
+use super::{gate,valid_row,FieldMeta,Geometry};
+use crate::dsp::*;
+use num_complex::Complex64 as C;
+use rayon::prelude::*;
+const FS:f64=17.734375;
+const R:Boundary=Boundary::Reflect;
+const N:Boundary=Boundary::Nearest;
+const SOS:[[[f64;5];3];3]=[
+[[0.0015101182233910517,0.0030202364467821034,0.0015101182233910517,-1.6181231205051385,0.7783429385944722],[1.0,0.0,-1.0,-1.5856523720801845,0.8590084523609527],[1.0,-2.0,1.0,-1.8054364315324796,0.9096105782122478]],
+[[0.0015101182233910493,0.0030202364467820987,0.0015101182233910493,-1.1299622185723825,0.7783429385944725],[1.0,0.0,-1.0,-1.0207312784051608,0.8743533759820661],[1.0,-2.0,1.0,-1.3473222889339775,0.8936468898100084]],
+[[0.0015101182233910498,0.0030202364467820995,0.0015101182233910498,-0.4224039442568371,0.7783429385944722],[1.0,0.0,-1.0,-0.24507628040610568,0.8810785970499448],[1.0,-2.0,1.0,-0.6401525800059648,0.8868257357033061]]];
+const ZI:[[[f64;2];3];3]=[
+[[0.036191041131291415,-0.02783431293715098],[-0.03770115935468247,-0.037701159354682455],[0.0,0.0]],
+[[0.007806125623832542,-0.005741114389319634],[-0.009316243847223592,-0.009316243847223592],[0.0,0.0]],
+[[0.002944708224398306,-0.0019572644849096916],[-0.004454826447789355,-0.004454826447789357],[0.0,0.0]]];
+fn sos(a:&[f64],s:Shape,h:usize)->Vec<f64>{
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+        let edge=21;let mut v=Vec::with_capacity(row.len()+2*edge);
+        for j in (1..=edge).rev(){v.push(2.0*row[0]-row[j]);}
+        v.extend_from_slice(row);
+        for j in 1..=edge{v.push(2.0*row[row.len()-1]-row[row.len()-1-j]);}
+        for _ in 0..2 {
+            let start=v[0];let mut z=ZI[h];for a in &mut z{a[0]*=start;a[1]*=start;}
+            for a in &mut v {
+                for (p,state) in SOS[h].iter().zip(&mut z){
+                    let y=p[0]**a+state[0];state[0]=p[1]**a-p[3]*y+state[1];state[1]=p[2]**a-p[4]*y;*a=y;
+                }
+            } v.reverse();
+        } dst.copy_from_slice(&v[edge..edge+s.w]);
+    });out
+}
+fn v2(y:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
+    let s=Shape{h:286,w:g.x1-g.x0};
+    let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
+    let a=crop(y,0.0);let ch=crop(c,32767.0);
+    let amp=blur(&hilbert_mag(&ch,s),s,1.2,9.0,R);
+    let q=pal_notch(&a,s,FS);
+    let mut out=y.to_vec();
+    out.par_chunks_mut(g.width).enumerate().skip(24).take(s.h).for_each(|(r,row)|{
+        let yy=r-24;
+        for x in 0..s.w {
+            let i=yy*s.w+x;let fade=(yy.min(s.h-1-yy) as f64/6.0).min(1.0)*(x.min(s.w-1-x) as f64/12.0).min(1.0);
+            row[g.x0+x]=u16_round(a[i]-q[i]*smooth((amp[i]-1000.0)/3000.0)*fade);
+        }
+    });out
+}
+fn v3(v:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
+    let s=g.shape();let a=map(c,|&v|v as f64-32767.0);
+    let ch=mag(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N));
+    let z=real(v);let mut corr=vec![0.0;s.len()];
+    for (f,sigma,k,th) in [(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)]{
+        let carr=carrier(s.w,f/FS);let e=env(&z,&carr,s,sigma,N);
+        corr.par_iter_mut().enumerate().for_each(|(i,a)|*a+=(e[i]*carr[i%s.w].conj()).re*smooth((2.0*ch[i]-1500.0)/5500.0)*((e[i].norm()-th)/(th*2.0)).clamp(0.0,1.0)*k);
+    }
+    let mask:Vec<f64>=(0..s.len()).map(|i|if (22..285).contains(&(i/s.w))&&(g.x0..g.x1).contains(&(i%s.w)){1.0}else{0.0}).collect();
+    let taper=blur(&mask,s,1.2,3.0,N);
+    (0..s.len()).into_par_iter().map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
+}
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry)->Vec<u16>{
+    let s=g.shape();let a=real(y);let z=real(v);
+    let chrom=blur(&mag(&env(&real(c),&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R);
+    let q=line_mode(&env(&a,&carrier(s.w,1.254/FS),s,9.0,R),s,2);
+    let amp=blur(&mag(&q),s,1.4,6.0,R);
+    let gate:Vec<_>=(0..s.len()).into_par_iter().map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect();
+    let unit=map(&q,|v|*v/(v.norm()+1e-6));
+    let mut corr=vec![0.0;s.len()];
+    for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+        let carr=carrier(s.w,h as f64*1.254/FS);
+        let refs:Vec<_>=unit.par_iter().enumerate().map(|(i,v)|carr[i%s.w].conj()*v.powu(h as u32)).collect();
+        let demod=zip(&z,&refs,|a,b|b.conj()**a);
+        let coeff=gaussian(&demod,s,sigma,false,R);
+        let pred=zip(&coeff,&refs,|a,b|(*a**b).re*2.0);
+        let pred=sos(&pred,s,h-1);
+        corr.par_iter_mut().enumerate().for_each(|(i,v)|*v+=k*gate[i]*pred[i]);
+    } zip(&z,&corr,|a,b|u16_round(a-b))
+}
+pub struct Prepared {
+    z:Vec<u16>, temporal:Option<Temporal>
+}
+struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool)->Prepared{
+    let s=g.shape();let z=v4(y,c,&v3(&v2(y,c,g),c,g),m,g);
+    if !temporal{return Prepared{z,temporal:None}}
+    let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
+    let ch=blur(&mag(&env(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R);
+    let q=line_mode(&env(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R),s,2);
+    let amp=blur(&mag(&q),s,1.4,6.0,R);
+    let weight=(0..s.len()).into_par_iter().map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
+    let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
+    let gradient:Vec<_>=(0..s.len()).into_par_iter().map(|i|{
+        let r=i/s.w;let x=i%s.w;let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
+        let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
+        ((lo[r*s.w+h]-lo[r*s.w+l])/(h-l) as f64).abs()+0.55*((lo[b*s.w+x]-lo[t*s.w+x])/(b-t) as f64).abs()
+    }).collect();
+    let edge=map(&blur(&gradient,s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)));
+    let hp=highpass(&f,s,18.0);
+    let es=[env(&hp,&carrier(s.w,1.881/FS),s,9.0,R),env(&hp,&carrier(s.w,3.135/FS),s,8.0,R)];
+    Prepared{z,temporal:Some(Temporal{lo,ch,g:weight,valid,edge,es})}
+}
+pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Vec<u16>{
+    let Some(t)=&p.temporal else{return p.z.clone()};
+    let s=g.shape();let mut weights=Vec::new();
+    for &(n,d) in neighbors {
+        let Some(n)=&n.temporal else{continue};
+        let err=blur(&zip(&t.lo,&n.lo,|a,b|(a-b).abs()),s,1.0,5.0,R);
+        let cd=blur(&zip(&t.ch,&n.ch,|a,b|(a-b).abs()),s,1.0,5.0,R);
+        let scale=if d==2{1450.0}else{1150.0};let distance=if d==2{1.0}else{0.65};
+        let w:Vec<_>=(0..s.len()).into_par_iter().map(|i|(-(err[i]/scale).powi(2)-(cd[i]/3000.0).powi(2)).exp()*n.valid[i]*distance).collect();
+        weights.push((n,w));
+    }
+    let refs=[carrier(s.w,1.881/FS),carrier(s.w,3.135/FS)];
+    (0..s.len()).into_par_iter().map(|i|{
+        let mut sum=0.8;for (_,w) in &weights{sum+=w[i];}
+        let mut corr=0.0;
+        for b in 0..2{
+            let e=t.es[b][i];let mut num=e*0.8;
+            for (n,w) in &weights{num+=n.es[b][i]*w[i];}
+            corr+=[0.83,0.95][b]*t.g[i]*t.edge[i]*((e-num/sum)*refs[b][i%s.w].conj()).re;
+        }
+        u16_round(p.z[i] as f64-corr)
+    }).collect()
+}

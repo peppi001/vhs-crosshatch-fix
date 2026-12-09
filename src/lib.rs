@@ -1,0 +1,74 @@
+//! Native VHS crosshatch correction library; independent of CLI, GUI and TBC I/O.
+mod dsp;
+mod ntsc;
+mod pal;
+pub mod tbc;
+use dsp::Shape;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum System { PAL, NTSC }
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    pub system:System, pub width:usize, pub height:usize,
+    pub sample_rate:f64, pub x0:usize, pub x1:usize
+}
+impl Geometry {
+    pub fn validate(&self)->anyhow::Result<()> {
+        use anyhow::ensure;
+        match self.system {
+            System::PAL=>ensure!(self.width==1135 && self.height==313 && (self.sample_rate-17734375.0).abs()<5.0 && self.x0==185 && self.x1==1107,"Unsupported PAL geometry"),
+            System::NTSC=>ensure!(self.width==910 && (262..=263).contains(&self.height) && (self.sample_rate-14318181.818).abs()<5.0 && (100..=200).contains(&self.x0) && self.x1>=800 && self.x1<=self.width && self.x1-self.x0>=650,"Unsupported NTSC geometry")
+        } Ok(())
+    }
+    fn shape(&self)->Shape {Shape{h:self.height,w:self.width}}
+    fn bounds(&self)->(usize,usize){match self.system{System::PAL=>(23,310),System::NTSC=>(24,self.height-4)}}
+    pub fn samples(&self)->usize {self.width*self.height}
+    pub fn field_rate(&self)->f64 {match self.system{System::PAL=>50.0,System::NTSC=>60000.0/1001.0}}
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct Dropouts {#[serde(default)] pub field_line:Vec<usize>}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct FieldMeta {
+    pub is_first_field:bool,
+    #[serde(default)] pub is_duplicate_field:bool,
+    #[serde(default, rename="dropOuts")] pub dropouts:Dropouts,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool}
+impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true}}}
+impl Options {pub fn validate(&self)->anyhow::Result<()> {
+    anyhow::ensure!([self.ntsc_strength,self.ntsc_coherent,self.ntsc_residual].iter().all(|v|(0.0..=1.0).contains(v)),"NTSC strengths must be in 0..1");Ok(())
+}}
+fn valid_row(meta:&FieldMeta,r:usize)->bool{
+    !meta.dropouts.field_line.iter().any(|&v|r>=v.saturating_sub(2)&&r<v.saturating_add(2))
+}
+fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
+    let r=i/g.width;let x=i%g.width;let (top,bottom)=g.bounds();
+    if r<top||r>=bottom||x<g.x0||x>=g.x1||!valid_row(m,r){0.0}
+    else {((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)}
+}
+pub struct Corrector {geometry:Geometry,options:Options}
+pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
+impl Corrector {
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;Ok(Self{geometry,options})}
+    pub fn geometry(&self)->&Geometry{&self.geometry}
+    /// Prepare a field once. PAL temporal context may reuse this result.
+    pub fn prepare(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<Prepared>{
+        anyhow::ensure!(y.len()==self.geometry.samples()&&c.len()==y.len(),"Invalid field length");
+        Ok(match self.geometry.system {
+            System::NTSC=>Prepared::Ntsc(ntsc::correct(y,c,meta,&self.geometry,self.options)),
+            System::PAL=>Prepared::Pal(pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal))
+        })
+    }
+    /// Neighbors must be same-parity, nonduplicate fields at distances 2 or 4.
+    /// Caller supplies them in chronological order, as in the V5 reference.
+    pub fn finish(&self,field:&Prepared,neighbors:&[(&Prepared,usize)])->Vec<u16>{
+        match field {
+            Prepared::Ntsc(y)=>y.clone(),
+            Prepared::Pal(p)=>{let neighbors:Vec<_>=neighbors.iter().filter_map(|(p,d)|match p{Prepared::Pal(v) if *d==2||*d==4=>Some((v,*d)),_=>None}).collect();pal::finish(p,&neighbors,&self.geometry)}
+        }
+    }
+}
