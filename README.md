@@ -51,6 +51,8 @@ Alpha.21 adds optional `--pal-fused-v5`. V5 preparation computes the 18-sigma ho
 
 Alpha.22 adds optional `--pal-simd-sos` (requires `--pal-fused-v4`). Four independent rows are processed together in AVX f64 lanes, with separate multiply/add/subtract operations and the same three SOS sections, odd extension and forward/backward initial states. No FMA or precision reduction. Unsupported CPUs use the original row-local scalar path. The synthetic regression compares all three harmonics against scalar rows with direct and FFT Gaussian modes, including zero-gate rows and an incomplete final SIMD group. The real-output verification disables SIMD in the reference. Alpha.21 reached 29.286 fields/s and matched all 71,051,000 tested output samples. Alpha.22 throughput and real-output equivalence remain unmeasured; PAL and NTSC defaults are unchanged.
 
+Alpha.23 increases the explicit PAL concurrency cap to 12 for benchmarking. Alpha.23 permits the existing `--fast-norm` option for PAL, including V2 Hilbert magnitude, V3 harmonic gating, V4 phase normalization, and V5 preparation. Finite bounded complex samples use sqrt(re*re+im*im), retaining f64 precision but potentially changing floating-point rounding. PAL comparison explicitly disables fast norm in the reference. Synthetic tests compare bounded magnitudes and complete prepared/finished output. Alpha.22 reached 29.531 fields/s and matched all 71,051,000 tested output samples; SIMD SOS made little throughput difference and remains optional. Alpha.23 performance and real-output equivalence require measurement. PAL and NTSC defaults remain unchanged.
+
 ## Build and run
 
 Developers: install Rust using rustup. For Linux desktop builds, use the system development libraries listed in the workflow.

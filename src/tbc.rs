@@ -51,7 +51,7 @@ pub fn effective_parallel_fields(system:System,requested:usize)->usize{
         // PAL prepared fields are larger and retain temporal context.
         // Keep serial scheduling as the default until real benchmarks.
         if requested==0{return 1}
-        return requested.min(workers).min(8).max(1)
+        return requested.min(workers).min(12).max(1)
     }
     if requested==0{workers.min(5)}else{requested.min(workers).min(16).max(1)}
 }
@@ -364,7 +364,7 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,..selected})?;
+    let reference=Corrector::new(g.clone(),Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,fast_norm:false,..selected})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {

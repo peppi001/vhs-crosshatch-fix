@@ -20,7 +20,7 @@ struct Cli{
     #[arg(long,value_enum,default_value="cpu",hide=true)] backend:Backend,
     /// Worker threads (0 = automatic).
     #[arg(long,default_value_t=0)] threads:usize,
-    /// Concurrent fields (0 = automatic, 1 = intra-field parallelism only; max 16 NTSC / 8 PAL).
+    /// Concurrent fields (0 = automatic, 1 = intra-field parallelism only; max 16 NTSC / 12 PAL).
     #[arg(long,default_value_t=0)] parallel_fields:usize,
     /// Disable NTSC batch prefetch for an I/O comparison.
     #[arg(long)] sync_io:bool,
@@ -85,10 +85,10 @@ fn run()->Result<()> {
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
     if let Some(n)=a.verify_pal_fields {
-        anyhow::ensure!(a.fft_gaussian||a.fused_rows||a.pal_pair_cache||a.pal_fused_v4||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5,"Select at least one PAL optimization for comparison");
+        anyhow::ensure!(a.fft_gaussian||a.fused_rows||a.pal_pair_cache||a.pal_fused_v4||a.pal_half_notch||a.pal_fused_v3||a.pal_fused_v5||a.fast_norm,"Select at least one PAL optimization for comparison");
         let v=tbc::verify_pal(&job,&stop,usize::try_from(n)?)?;
         println!("PAL comparison: {} fields | {} samples",v.fields,v.samples);
-        println!("Reference: direct FIR | Candidate: FFT={} Fused rows={} Pair cache={} Fused V4={} Fused pairs={} Half notch={} Fused V3={} Fused V5={} SIMD SOS={}",a.fft_gaussian,a.fused_rows,a.pal_pair_cache,a.pal_fused_v4,a.pal_fused_pairs,a.pal_half_notch,a.pal_fused_v3,a.pal_fused_v5,a.pal_simd_sos);
+        println!("Reference: direct FIR | Candidate: FFT={} Fused rows={} Pair cache={} Fused V4={} Fused pairs={} Half notch={} Fused V3={} Fused V5={} SIMD SOS={} Fast norm={}",a.fft_gaussian,a.fused_rows,a.pal_pair_cache,a.pal_fused_v4,a.pal_fused_pairs,a.pal_half_notch,a.pal_fused_v3,a.pal_fused_v5,a.pal_simd_sos,a.fast_norm);
         println!("Exact match: {:.8}% | Changed samples: {} | Max difference: {} LSB | RMS: {:.9} LSB",
             100.0*(v.samples-v.changed) as f64/v.samples.max(1) as f64,v.changed,v.max_difference,v.rms());
         anyhow::ensure!(v.changed==0,"PAL output differs from reference");

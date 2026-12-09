@@ -593,7 +593,7 @@ pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     });
     out
 }
-pub fn hilbert_mag(a:&[f64],s:Shape)->Vec<f64>{
+pub fn hilbert_mag(a:&[f64],s:Shape,fast:bool)->Vec<f64>{
     let (forward,inverse)=PAL_FFT_PLANNER.with(|p|{
         let mut p=p.borrow_mut();
         (p.plan_fft_forward(s.w),p.plan_fft_inverse(s.w))
@@ -608,7 +608,7 @@ pub fn hilbert_mag(a:&[f64],s:Shape)->Vec<f64>{
             if i==0 || (s.w%2==0 && i==s.w/2) {} else if i<=(s.w-1)/2 {*x*=2.0} else {*x=C::default()}
         }
         inverse.process_with_scratch(v,scratch);
-        for (d,x) in dst.iter_mut().zip(v.iter()){*d=x.norm()/s.w as f64;}
+        for (d,x) in dst.iter_mut().zip(v.iter()){*d=if fast{x.norm_sqr().sqrt()}else{x.norm()}/s.w as f64;}
     });out
 }
 fn fft2(a:&mut [C],s:Shape,inverse:bool){

@@ -150,11 +150,11 @@ fn v4_harmonic_simd(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usiz
             });
     }
 }
-fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool)->Vec<u16>{
+fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool,fast:bool)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
     let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
     let a=crop(y,0.0);let ch=crop(c,32767.0);
-    let amp=blur(&hilbert_mag(&ch,s),s,1.2,9.0,R);
+    let amp=blur(&hilbert_mag(&ch,s,fast),s,1.2,9.0,R);
     let q=if half_notch{pal_notch_half(&a,s,FS)}else{pal_notch(&a,s,FS)};
     let mut out=y.to_vec();
     out.par_chunks_mut(g.width).with_min_len(parallel_min_len()).enumerate().skip(24).take(s.h).for_each(|(r,row)|{
@@ -175,7 +175,14 @@ fn v3_taper(g:&Geometry)->&'static [f64]{
         blur(&mask,s,1.2,3.0,N)
     })).as_slice()
 }
-fn v3_rows(v:&[u16],ch:&[f64],g:&Geometry)->Vec<u16>{
+#[inline]
+fn magnitude(v:C,fast:bool)->f64{
+    if fast{v.norm_sqr().sqrt()}else{v.norm()}
+}
+fn magnitudes(a:&[C],fast:bool)->Vec<f64>{
+    if fast{map(a,|v|v.norm_sqr().sqrt())}else{mag(a)}
+}
+fn v3_rows(v:&[u16],ch:&[f64],g:&Geometry,fast:bool)->Vec<u16>{
     let s=g.shape();
     let harmonics=[(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)];
     let carriers=harmonics.map(|(f,_,_,_)|carrier(s.w,f/FS));
@@ -200,7 +207,7 @@ fn v3_rows(v:&[u16],ch:&[f64],g:&Geometry)->Vec<u16>{
                 filters[h].apply(modulated,e,&mut scratch[h]);
                 for x in g.x0..g.x1{
                     let q=e[x]*2.0;
-                    corr[x]+=(q*carr[x].conj()).re*gates[x]*((q.norm()-th)/(th*2.0)).clamp(0.0,1.0)*k;
+                    corr[x]+=(q*carr[x].conj()).re*gates[x]*((magnitude(q,fast)-th)/(th*2.0)).clamp(0.0,1.0)*k;
                 }
             }
             for x in g.x0..g.x1{
@@ -209,26 +216,26 @@ fn v3_rows(v:&[u16],ch:&[f64],g:&Geometry)->Vec<u16>{
         });
     out
 }
-fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool)->Vec<u16>{
+fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool,fused_v3:bool,fast:bool)->Vec<u16>{
     let s=g.shape();let a=map(c,|&v|v as f64-32767.0);
-    let ch=mag(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N));
-    if fused_v3{return v3_rows(v,&ch,g)}
+    let ch=magnitudes(&blur(&modulate(&a,&carrier(s.w,0.25),s),s,1.0,10.0,N),fast);
+    if fused_v3{return v3_rows(v,&ch,g,fast)}
     let z=real(v);let mut corr=vec![0.0;s.len()];
     for (f,sigma,k,th) in [(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)]{
         let carr=carrier(s.w,f/FS);let e=envelope(&z,&carr,s,sigma,N,fused);
-        corr.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,a)|*a+=(e[i]*carr[i%s.w].conj()).re*smooth((2.0*ch[i]-1500.0)/5500.0)*((e[i].norm()-th)/(th*2.0)).clamp(0.0,1.0)*k);
+        corr.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,a)|*a+=(e[i]*carr[i%s.w].conj()).re*smooth((2.0*ch[i]-1500.0)/5500.0)*((magnitude(e[i],fast)-th)/(th*2.0)).clamp(0.0,1.0)*k);
     }
     let mask:Vec<f64>=(0..s.len()).map(|i|if (22..285).contains(&(i/s.w))&&(g.x0..g.x1).contains(&(i%s.w)){1.0}else{0.0}).collect();
     let taper=blur(&mask,s,1.2,3.0,N);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
-    let chrom=blur(&mag(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
+    let chrom=blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R);
     let q=line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
-    let amp=blur(&mag(&q),s,1.4,6.0,R);
+    let amp=blur(&magnitudes(&q,fast),s,1.4,6.0,R);
     let gate:Vec<_>=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((chrom[i]-3500.0)/8500.0).clamp(0.0,1.0)*((amp[i]-850.0)/2300.0).clamp(0.0,1.0)).collect();
-    let unit=map(&q,|v|*v/(v.norm()+1e-6));
+    let unit=map(&q,|v|*v/(magnitude(*v,fast)+1e-6));
     let mut corr=vec![0.0;s.len()];
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
         if simd_sos{
@@ -294,7 +301,7 @@ fn hp_envelope_rows(input:&[u16],s:Shape,first:(f64,f64),second:Option<(f64,f64)
     }
     (a,b)
 }
-fn line_mode_magnitude(a:&[C],s:Shape,lag:usize)->Vec<f64>{
+fn line_mode_magnitude(a:&[C],s:Shape,lag:usize,fast:bool)->Vec<f64>{
     let mut out=vec![0.0;s.len()];
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,dst)|{
         let center=&a[r*s.w..(r+1)*s.w];
@@ -302,7 +309,7 @@ fn line_mode_magnitude(a:&[C],s:Shape,lag:usize)->Vec<f64>{
         let forward=&a[f*s.w..(f+1)*s.w];
         let back=&a[b*s.w..(b+1)*s.w];
         for (((v,&q),&f),&b) in dst.iter_mut().zip(center).zip(forward).zip(back){
-            *v=((q*2.0-f-b)*0.25).norm();
+            *v=magnitude((q*2.0-f-b)*0.25,fast);
         }
     });
     out
@@ -312,17 +319,17 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
-    let z2=v2(y,c,g,half_notch);
+    let z2=v2(y,c,g,half_notch,fast);
     let v2_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let z3=v3(&z2,c,g,fused,fused_v3);
+    let z3=v3(&z2,c,g,fused,fused_v3,fast);
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -331,14 +338,14 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let f=real(&z);let lo=blur(&f,s,0.65,5.0,R);
     let ch=if fused_v5{
         let (e,_)=hp_envelope_rows(c,s,(0.25,6.0),None);
-        blur(&mag(&e),s,1.2,5.0,R)
-    }else{blur(&mag(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R)};
+        blur(&magnitudes(&e,fast),s,1.2,5.0,R)
+    }else{blur(&magnitudes(&envelope(&highpass(&real(c),s,18.0),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R)};
     let amp=if fused_v5{
         let (e,_)=hp_envelope_rows(y,s,(1.254/FS,9.0),None);
-        blur(&line_mode_magnitude(&e,s,2),s,1.4,6.0,R)
+        blur(&line_mode_magnitude(&e,s,2,fast),s,1.4,6.0,R)
     }else{
         let q=line_mode(&envelope(&highpass(&real(y),s,18.0),&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
-        blur(&mag(&q),s,1.4,6.0,R)
+        blur(&magnitudes(&q,fast),s,1.4,6.0,R)
     };
     let weight=(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|gate(g,m,i)*((ch[i]-4200.0)/7000.0).clamp(0.0,1.0)*((amp[i]-1000.0)/2200.0).clamp(0.0,1.0)).collect();
     let valid=(0..s.len()).map(|i|if valid_row(m,i/s.w){1.0}else{0.0}).collect();
@@ -510,8 +517,8 @@ mod v3_row_tests{
         }).collect();
         for fft in [false,true]{
             with_fft_gaussian(fft,||{
-                let reference=v3(&y,&c,&g,true,false);
-                let actual=v3(&y,&c,&g,true,true);
+                let reference=v3(&y,&c,&g,true,false,false);
+                let actual=v3(&y,&c,&g,true,true,false);
                 assert_eq!(reference,actual);
                 assert!(reference.iter().zip(&y).any(|(&a,&b)|a!=b));
             });
@@ -533,7 +540,7 @@ mod v5_row_tests{
                     let (p,q)=hp_envelope_rows(&a,s,first,second);
                     let expected=env(&hp,&carrier(s.w,first.0),s,first.1,R);
                     assert_eq!(p,expected);
-                    assert_eq!(line_mode_magnitude(&p,s,2),mag(&line_mode(&expected,s,2)));
+                    assert_eq!(line_mode_magnitude(&p,s,2,false),mag(&line_mode(&expected,s,2)));
                     if let Some((f,sigma))=second{
                         assert_eq!(q,env(&hp,&carrier(s.w,f),s,sigma,R));
                     }else{assert!(q.is_empty());}
@@ -564,5 +571,29 @@ mod simd_sos_tests{
                 assert!(reference.iter().any(|v|v.abs()>1.0));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod pal_fast_norm_tests{
+    use super::*;
+    #[test]
+    fn fast_norm_preserves_bounded_magnitude(){
+        for i in 0..10000{
+            let v=C::new((i*71%65536) as f64-32768.0,(i*391%65536) as f64-32768.0);
+            let a=magnitude(v,false);let b=magnitude(v,true);
+            assert!((a-b).abs()<=1e-10);
+        }
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+1800.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
+        let m=FieldMeta::default();
+        with_fft_gaussian(true,||{
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true);
+            let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
+            assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
+        });
     }
 }
