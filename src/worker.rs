@@ -32,6 +32,7 @@ fn event(p: Progress, line: Option<String>) -> Event {
         Progress::Fields { done, total, fields_per_second } => Update::Fields { done, total, fields_per_second },
         Progress::LumaProfile { seconds, timing, .. } => Update::LumaProfile { fields: timing.fields, seconds },
         Progress::Chroma { done, total } => Update::Chroma { done, total },
+        Progress::ChromaProfile { .. } => return Event { line, update: None },
         Progress::Completed { .. } => Update::Completed,
     };
     Event { line, update: Some(update) }

@@ -32,7 +32,7 @@ The corresponding output files are:
 - `recording_CrosshatchFix_chroma.tbc`
 - `recording_CrosshatchFix.tbc.json`
 
-Only the luma samples are corrected. Chroma and JSON metadata are copied unchanged. Existing files are not overwritten. Processing can be cancelled.
+Only the luma samples are corrected. Chroma and JSON metadata are copied unchanged. Chroma uses the operating system's native copy API (Windows CopyFileExW or Linux copy_file_range), with a buffered fallback when necessary. Compatible network servers and file systems may perform the copy internally without transferring the file contents through the client. The log reports the copy method and elapsed time, including the final flush; use of a native API alone does not prove that the server performed the copy. Existing files are not overwritten. Processing can be cancelled.
 
 The GUI runs the same executable as an isolated, console-free processing worker and communicates through pipes. Both interfaces access input and output files directly, including network paths, and report the same processing, input/output and filter timing diagnostics. The GUI retains the final luma throughput and supports saving the full diagnostic log.
 
@@ -63,6 +63,7 @@ Windows and Linux executable archives are built by GitHub Actions.
 - `src/dsp.rs`: Shared numerical operations.
 - `src/lib.rs`: Video geometry and correction interface.
 - `src/tbc.rs`: TBC file handling and bounded field processing.
+- `src/chroma_copy.rs`: Native companion-file copying.
 - `src/main.rs`: Command-line interface.
 - `src/gui.rs`: Desktop interface.
 

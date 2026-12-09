@@ -14,7 +14,7 @@ struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
 pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>}
 #[derive(Clone,Debug)]
-pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
+pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
 fn sibling(p:&Path,s:&str)->PathBuf{
     let mut name=p.file_stem().unwrap_or_default().to_os_string();name.push(s);p.with_file_name(name)
@@ -322,7 +322,7 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut y_stage=tempfile::NamedTempFile::new_in(parent)?;
-    let mut c_stage=tempfile::NamedTempFile::new_in(parent)?;
+    let c_stage=tempfile::NamedTempFile::new_in(parent)?;
     let mut j_stage=tempfile::NamedTempFile::new_in(parent)?;
     progress(Progress::Started{geometry:geometry.clone(),fields:total});
     let started=Instant::now();
@@ -358,15 +358,14 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     }
     progress(Progress::LumaProfile{seconds:started.elapsed().as_secs_f64(),write_seconds,queue_wait_seconds,drain_seconds,timing});
     cancelled(stop)?;
-    let mut src=BufReader::new(File::open(&chroma)?);let mut buf=vec![0u8;8*1024*1024];let mut done=0u64;
-    progress(Progress::Chroma{done,total:expected});
-    loop{
-        cancelled(stop)?;let n=src.read(&mut buf)?;if n==0{break}
-        c_stage.write_all(&buf[..n])?;done+=n as u64;progress(Progress::Chroma{done,total:expected});
-    }
-    ensure!(done==expected,"Chroma changed during processing");
+    let copy_started=Instant::now();
+    progress(Progress::Chroma{done:0,total:expected});
+    let (c_stage,method)=crate::chroma_copy::copy_chroma(&chroma,c_stage,expected,stop,|done|{
+        progress(Progress::Chroma{done,total:expected});
+    })?;
+    progress(Progress::ChromaProfile{bytes:expected,seconds:copy_started.elapsed().as_secs_f64(),method});
     std::io::copy(&mut File::open(&meta)?,j_stage.as_file_mut())?;
-    for p in [&y_stage,&c_stage,&j_stage]{p.as_file().sync_all()?;}
+    for p in [&y_stage,&j_stage]{p.as_file().sync_all()?;}
     cancelled(stop)?;
     // Publish only completed files, never overwrite. Roll back this job's
     // published companions if a later persist fails.
