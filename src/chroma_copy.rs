@@ -217,6 +217,7 @@ pub(crate) fn copy_chroma(source: &Path, stage: NamedTempFile, expected: u64,
     stage.as_file().sync_all().context("Flush chroma output")?;
     cancelled(stop)?;
     progress(expected);
+    cancelled(stop)?;
     Ok((stage, method))
 }
 
@@ -252,7 +253,7 @@ mod tests {
         stage.write_all(&data[..3]).unwrap();
         buffered(&mut File::open(&input).unwrap(), stage.as_file_mut(), 3,
             data.len() as u64, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert_eq!(fs::read(stage.path()).unwrap(), data);
+        assert_eq!(fs::read(stage.path()).unwrap().as_slice(), data);
     }
 
     #[test]
