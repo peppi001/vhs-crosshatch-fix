@@ -59,6 +59,7 @@ pub struct IoTiming {
     pub read_seconds:f64,
     pub wait_seconds:f64,
     pub filter_seconds:f64,
+    pub stage_seconds:[f64;3],
     pub fields:usize,
 }
 struct BatchReader {
@@ -97,17 +98,19 @@ fn filter_batch(engine:&Corrector,meta:&[FieldMeta],batch:RawBatch,stop:&AtomicB
     let start=batch.start;
     timing.read_seconds+=batch.read.as_secs_f64();
     let began=Instant::now();
-    let results:Vec<Result<Vec<u16>>>=batch.fields.into_par_iter().enumerate().map(|(i,(y,c))|{
+    let results:Vec<Result<(Vec<u16>,[f64;3])>>=batch.fields.into_par_iter().enumerate().map(|(i,(y,c))|{
         cancelled(stop)?;
         crate::dsp::field_worker(||{
-            let p=engine.prepare(&y,&c,&meta[start+i])?;
-            Ok(engine.finish(&p,&[]))
+            let (p,stages)=engine.prepare_timed(&y,&c,&meta[start+i])?;
+            Ok((engine.finish(&p,&[]),stages))
         })
     }).collect();
     timing.filter_seconds+=began.elapsed().as_secs_f64();
     for (i,result) in results.into_iter().enumerate(){
         cancelled(stop)?;
-        consume(start+i,result?)?;
+        let (output,stages)=result?;
+        for (sum,value) in timing.stage_seconds.iter_mut().zip(stages){*sum+=value;}
+        consume(start+i,output)?;
         timing.fields+=1;
     }
     Ok(())
@@ -244,6 +247,12 @@ impl FftComparison{
 /// Compare both engines on the same real NTSC inputs without producing files.
 /// This is intentionally a separate operation from throughput benchmarking.
 pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    compare_engines(job,stop,count,Options{fft_gaussian:false,..job.options},Options{fft_gaussian:true,..job.options})
+}
+pub fn verify_fast(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
+    compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,..job.options},Options{fast_norm:true,..job.options})
+}
+fn compare_engines(job:&Job,stop:&AtomicBool,count:usize,reference:Options,candidate:Options)->Result<FftComparison>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
@@ -253,8 +262,8 @@ pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let end=count.min(fields.len());
     ensure!(end>0,"Comparison requires at least one field");
-    let direct=Corrector::new(g.clone(),Options{fft_gaussian:false,..job.options})?;
-    let fft=Corrector::new(g.clone(),Options{fft_gaussian:true,..job.options})?;
+    let direct=Corrector::new(g.clone(),reference)?;
+    let fft=Corrector::new(g.clone(),candidate)?;
     let parallel=effective_parallel_fields(g.system,job.parallel_fields);
     let mut reader=BatchReader::new(job,&chroma,g.samples(),0)?;
     let mut total=FftComparison::default();

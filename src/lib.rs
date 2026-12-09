@@ -37,8 +37,8 @@ pub struct FieldMeta {
     #[serde(default, rename="dropOuts")] pub dropouts:Dropouts,
 }
 #[derive(Clone, Copy, Debug)]
-pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool}
-impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false}}}
+pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool,pub fast_norm:bool}
+impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false,fast_norm:false}}}
 impl Options {pub fn validate(&self)->anyhow::Result<()> {
     anyhow::ensure!([self.ntsc_strength,self.ntsc_coherent,self.ntsc_residual].iter().all(|v|(0.0..=1.0).contains(v)),"NTSC strengths must be in 0..1");Ok(())
 }}
@@ -53,14 +53,20 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 pub struct Corrector {geometry:Geometry,options:Options}
 pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
-    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;anyhow::ensure!(!options.fft_gaussian||geometry.system==System::NTSC,"Experimental FFT Gaussian is currently NTSC-only");Ok(Self{geometry,options})}
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;anyhow::ensure!(!(options.fft_gaussian||options.fast_norm)||geometry.system==System::NTSC,"Experimental FFT Gaussian and fast norm are currently NTSC-only");Ok(Self{geometry,options})}
     pub fn geometry(&self)->&Geometry{&self.geometry}
     /// Prepare a field once. PAL temporal context may reuse this result.
     pub fn prepare(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<Prepared>{
+        Ok(self.prepare_timed(y,c,meta)?.0)
+    }
+    pub(crate) fn prepare_timed(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<(Prepared,[f64;3])>{
         anyhow::ensure!(y.len()==self.geometry.samples()&&c.len()==y.len(),"Invalid field length");
         Ok(match self.geometry.system {
-            System::NTSC=>Prepared::Ntsc(dsp::with_fft_gaussian(self.options.fft_gaussian,||ntsc::correct(y,c,meta,&self.geometry,self.options))),
-            System::PAL=>Prepared::Pal(pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal))
+            System::NTSC=>{
+                let (out,times)=dsp::with_fft_gaussian(self.options.fft_gaussian,||ntsc::correct_timed(y,c,meta,&self.geometry,self.options));
+                (Prepared::Ntsc(out),times)
+            },
+            System::PAL=>(Prepared::Pal(pal::prepare(y,c,meta,&self.geometry,self.options.pal_temporal)),[0.0;3])
         })
     }
     /// Neighbors must be same-parity, nonduplicate fields at distances 2 or 4.

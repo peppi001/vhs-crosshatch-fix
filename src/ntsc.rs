@@ -4,9 +4,15 @@ use crate::dsp::*;
 use rayon::prelude::*;
 use num_complex::Complex64 as C;
 const R:Boundary=Boundary::Reflect;
-fn chroma(c:&[u16],s:Shape)->Vec<f64>{
+use std::time::Instant;
+// The NTSC inputs are bounded 16-bit samples and all intermediate
+// amplitudes remain far inside the safe f64 squaring range.
+#[inline]
+fn amplitude(v:C,fast:bool)->f64{if fast{v.norm_sqr().sqrt()}else{v.norm()}}
+fn amplitudes(a:&[C],fast:bool)->Vec<f64>{if fast{map(a,|v|v.norm_sqr().sqrt())}else{mag(a)}}
+fn chroma(c:&[u16],s:Shape,fast:bool)->Vec<f64>{
     let a=map(c,|&v|v as f64-32767.0);
-    blur(&mag(&env(&a,&carrier(s.w,0.25),s,6.0,R)),s,1.2,5.0,R)
+    blur(&amplitudes(&env(&a,&carrier(s.w,0.25),s,6.0,R),fast),s,1.2,5.0,R)
 }
 fn edges(a:&[f64],s:Shape)->Vec<f64>{
     let lo=blur(a,s,0.8,7.0,R);
@@ -52,7 +58,7 @@ fn r2(y:&[u16],ch:&[f64],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
     for (h,sigma,modes) in [(1,17.0,&modes1[..]),(2,15.0,&modes2[..])] {
         let carr=carrier(s.w,40.0*h as f64/s.w as f64);
         let q=env(&hp,&carr,s,sigma,R);
-        let mag=gaussian(&mag(&q),s,2.2,true,R);
+        let mag=gaussian(&amplitudes(&q,o.fast_norm),s,2.2,true,R);
         for &(mode,gain,threshold) in modes {
             if mode==0.0&&o.ntsc_coherent==0.0{continue}
             let e=project(&q,s,mode);
@@ -63,7 +69,7 @@ fn r2(y:&[u16],ch:&[f64],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
                 let mag=&mag[start..start+s.w];
                 let edge=&edge_weight[start..start+s.w];
                 for ((((v,&e),&mag),&edge),&phase) in row.iter_mut().zip(es).zip(mag).zip(edge).zip(&carr){
-                    let amp=e.norm();
+                    let amp=amplitude(e,o.fast_norm);
                     let mut w=smooth((amp/(mag+1e-6)-0.50)/0.35)*smooth((amp-threshold)/threshold);
                     w*=if mode==0.0{edge*o.ntsc_coherent}else{edge};
                     *v+=gain*w*(e*phase.conj()).re;
@@ -72,10 +78,21 @@ fn r2(y:&[u16],ch:&[f64],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
         }
     } apply(y,&corr,&cg,g,m,o.ntsc_strength)
 }
+#[cfg(test)]
 pub(super) fn correct(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->Vec<u16>{
-    if o.ntsc_strength==0.0{return y.to_vec()}
-    let s=g.shape();let ch=chroma(c,s);let base=r2(y,&ch,m,g,o);
-    if o.ntsc_residual==0.0{return base}
+    correct_timed(y,c,m,g,o).0
+}
+pub(super) fn correct_timed(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->(Vec<u16>,[f64;3]){
+    if o.ntsc_strength==0.0{return (y.to_vec(),[0.0;3])}
+    let s=g.shape();
+    let began=Instant::now();
+    let ch=chroma(c,s,o.fast_norm);
+    let chroma_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let base=r2(y,&ch,m,g,o);
+    let r2_seconds=began.elapsed().as_secs_f64();
+    if o.ntsc_residual==0.0{return (base,[chroma_seconds,r2_seconds,0.0])}
+    let began=Instant::now();
     let a=real(&base);let cg=map(&ch,|v|smooth((v-1800.0)/4500.0));
     let eg=map(&edges(&a,s),|v|(1.0/(1.0+(v/650.0).powi(2))).sqrt());
     let hp=highpass(&a,s,14.0);let mut corr=vec![0.0;s.len()];
@@ -83,10 +100,10 @@ pub(super) fn correct(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->Vec
     for (h,sigma,modes) in [(1,12.0,&[-0.25,0.25][..]),(2,11.0,&[0.5][..])] {
         let carr=carrier(s.w,40.0*h as f64/s.w as f64);
         let q=env(&hp,&carr,s,sigma,R);let q=zip(&q,&gaussian(&q,s,2.2,true,R),|a,b|*a-*b);
-        let mag=gaussian(&mag(&q),s,2.2,true,R);
+        let mag=gaussian(&amplitudes(&q,o.fast_norm),s,2.2,true,R);
         let es:Vec<Vec<C>>=modes.iter().map(|&mode|project(&q,s,mode)).collect();
         let energies:Vec<f64>=if modes.len()==2 {es.iter().map(|e|{
-            let sum:f64=(top..bottom).map(|r|(g.x0..g.x1).map(|x|{let i=r*s.w+x;(e[i].norm()*cg[i]).powi(2)}).sum::<f64>()).sum();
+            let sum:f64=(top..bottom).map(|r|(g.x0..g.x1).map(|x|{let i=r*s.w+x;(amplitude(e[i],o.fast_norm)*cg[i]).powi(2)}).sum::<f64>()).sum();
             sum/((bottom-top)*(g.x1-g.x0)) as f64
         }).collect()} else {Vec::new()};
         for (k,e) in es.iter().enumerate(){
@@ -97,14 +114,15 @@ pub(super) fn correct(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,o:Options)->Vec
                 let mag=&mag[start..start+s.w];
                 let edge=&eg[start..start+s.w];
                 for ((((v,&e),&mag),&edge),&phase) in row.iter_mut().zip(es).zip(mag).zip(edge).zip(&carr){
-                    let amp=e.norm();
+                    let amp=amplitude(e,o.fast_norm);
                     let w=smooth((amp/(mag+1e-6)-0.35)/0.40)*smooth((amp-22.0)/65.0)*ratio;
                     *v+=0.98*w*edge*(e*phase.conj()).re;
                 }
             });
         }
     }
-    apply(&base,&corr,&cg,g,m,o.ntsc_strength*o.ntsc_residual)
+    let out=apply(&base,&corr,&cg,g,m,o.ntsc_strength*o.ntsc_residual);
+    (out,[chroma_seconds,r2_seconds,began.elapsed().as_secs_f64()])
 }
 
 #[cfg(test)]
@@ -211,6 +229,10 @@ mod tests {
             assert!(actual.iter().all(|v|v==&expected));
             let fft=pool.install(||with_fft_gaussian(true,||correct(&y,&c,&m,&g,o)));
             assert!(fft.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
+            let fast=pool.install(||correct(&y,&c,&m,&g,Options{fast_norm:true,..o}));
+            assert!(fast.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
+            let combined=pool.install(||with_fft_gaussian(true,||correct(&y,&c,&m,&g,Options{fast_norm:true,..o})));
+            assert!(combined.iter().zip(&expected).all(|(&a,&b)|a.abs_diff(b)<=1));
         }
     }
 }
