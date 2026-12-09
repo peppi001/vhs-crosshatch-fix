@@ -303,11 +303,17 @@ pub(crate) struct ComplexRowFilter {
 pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>,real:Vec<f64>}
 impl ComplexRowFilter {
     pub(crate) fn new(width:usize,sigma:f64,b:Boundary)->Self{
+        Self::new_impl(width,sigma,b,false)
+    }
+    pub(crate) fn new_fft(width:usize,sigma:f64,b:Boundary)->Self{
+        Self::new_impl(width,sigma,b,true)
+    }
+    fn new_impl(width:usize,sigma:f64,b:Boundary,force_fft:bool)->Self{
         assert!(width>0&&sigma>0.0);
         let radius=(4.0*sigma+0.5) as isize;
         let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
         let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
-        let plan=if sigma>=8.0&&width>=128&&FFT_GAUSSIAN.with(Cell::get){
+        let plan=if force_fft||(sigma>=8.0&&width>=128&&FFT_GAUSSIAN.with(Cell::get)){
             Some(gaussian_fft_plan(width,sigma,&weights))
         }else{None};
         let left=(-radius..0).map(|j|index(j,width,b)).collect();

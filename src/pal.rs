@@ -634,16 +634,52 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
         });
     out
 }
-pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool)->Prepared{
+// Same finite Gaussian and reflected boundary as the V6 reference.
+ // Pack two real amplitude rows to avoid a separate complex transform
+ // for each real row; the vertical FIR retains its original tap order.
+fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
+    let a=gaussian(a,s,sy,true,R);
+    let filter=ComplexRowFilter::new_fft(s.w,sx,R);
+    let mut out=vec![0.0;s.len()];
+    out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(2*s.w))
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),|(input,output,scratch),(dst,src)|{
+            let (a,b)=src.split_at(s.w);
+            for (x,v) in input.iter_mut().enumerate(){*v=C::new(a[x],b.get(x).copied().unwrap_or(0.0));}
+            filter.apply(input,output,scratch);
+            let (a,b)=dst.split_at_mut(s.w);
+            for (v,z) in a.iter_mut().zip(output.iter()){*v=z.re;}
+            for (v,z) in b.iter_mut().zip(output.iter()){*v=z.im;}
+        });
+    out
+}
+fn analysis_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64)->Vec<C>{
+    let carr=carrier(s.w,cycles);
+    let filter=ComplexRowFilter::new_fft(s.w,sigma,R);
+    let mut out=vec![C::default();s.len()];
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(input.par_chunks(s.w))
+        .for_each_init(||(vec![C::default();s.w],filter.scratch()),|(row,scratch),(dst,input)|{
+            for ((v,&a),&c) in row.iter_mut().zip(input).zip(&carr){*v=c*(a as f64);}
+            filter.apply(row,dst,scratch);
+            for v in dst{*v=*v*2.0;}
+        });
+    out
+}
+fn v6_analysis(y:&[u16],c:&[u16],s:Shape,fast:bool,packed:bool)->(Vec<f64>,Vec<f64>,Vec<C>){
+    let ch=if packed{
+        let e=analysis_envelope(c,s,0.25,6.0);
+        analysis_blur_packed(&magnitudes(&e,fast),s,1.2,5.0)
+    }else{chroma_v4(c,s,true,fast)};
+    let e=if packed{analysis_envelope(y,s,1.254/FS,9.0)}else{envelope(&real(y),&carrier(s.w,1.254/FS),s,9.0,R,true)};
+    let (raw_amp,unit)=phase_and_unit(&e,s,fast);
+    drop(e);
+    let amp=if packed{analysis_blur_packed(&raw_amp,s,1.4,6.0)}else{blur(&raw_amp,s,1.4,6.0,R)};
+    (ch,amp,unit)
+}
+pub(super) fn prepare_v6(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,fast:bool,packed_analysis:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
-    let ch=chroma_v4(c,s,true,fast);
-    let e=envelope(&real(y),&carrier(s.w,1.254/FS),s,9.0,R,true);
-    let (raw_amp,unit)=phase_and_unit(&e,s,fast);
-    drop(e);
-    let amp=blur(&raw_amp,s,1.4,6.0,R);
-    drop(raw_amp);
+    let (ch,amp,unit)=v6_analysis(y,c,s,fast,packed_analysis);
     let analysis_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let crop=Shape{h:286,w:g.x1-g.x0};
@@ -1157,7 +1193,7 @@ mod unified_v6_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let p=prepare_v6(&y,&c,&m,&g,true);
+            let p=prepare_v6(&y,&c,&m,&g,true,false);
             let z=p.float_z.as_ref().unwrap();
             assert!(z.iter().all(|v|v.is_finite()));
             let sim=pair_similarity(&p,&p,2,&g,true);
@@ -1167,5 +1203,30 @@ mod unified_v6_tests{
             for i in 0..s.len(){if gate(&g,&m,i)==0.0{assert_eq!(a[i],y[i]);}}
             assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
         });
+    }
+}
+
+#[cfg(test)]
+mod v6_packed_analysis_tests{
+    use super::*;
+    #[test]
+    fn packed_analysis_retains_gaussian_and_odd_tail(){
+        for s in [Shape{h:9,w:1135},Shape{h:10,w:1135}]{
+            let a:Vec<f64>=(0..s.len()).map(|i|(i*7919%65536) as f64).collect();
+            for (sy,sx) in [(1.2,5.0),(1.4,6.0)]{
+                let b=blur(&a,s,sy,sx,R);
+                let c=analysis_blur_packed(&a,s,sy,sx);
+                assert!(b.iter().zip(&c).all(|(x,y)|(x-y).abs()<1e-7));
+            }
+            let y:Vec<u16>=a.iter().map(|&v|v as u16).collect();
+            let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
+            with_fft_gaussian(true,||{
+                let (ch,amp,u)=v6_analysis(&y,&c,s,true,false);
+                let (ch2,amp2,u2)=v6_analysis(&y,&c,s,true,true);
+                assert!(ch.iter().zip(&ch2).all(|(x,y)|(x-y).abs()<1e-7));
+                assert!(amp.iter().zip(&amp2).all(|(x,y)|(x-y).abs()<1e-7));
+                assert!(u.iter().zip(&u2).all(|(x,y)|(*x-*y).norm()<1e-8));
+            });
+        }
     }
 }

@@ -447,6 +447,21 @@ pub struct FftComparison {
     pub max_difference:u16,
     pub squared_error:u128,
     pub protected_changes:u64,
+    pub pal_regions:[PalDifference;3],
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct PalDifference{
+    pub samples:u64,pub changed:u64,pub max_difference:u16,pub squared_error:u128,
+    pub peak_field:usize,pub peak_row:usize,pub peak_column:usize,
+}
+impl PalDifference{
+    pub fn rms(&self)->f64{(self.squared_error as f64/self.samples.max(1) as f64).sqrt()}
+    fn add(&mut self,d:u16,field:usize,row:usize,column:usize){
+        self.samples+=1;
+        if d!=0{self.changed+=1;}
+        self.squared_error+=(d as u128)*(d as u128);
+        if d>self.max_difference{self.max_difference=d;self.peak_field=field;self.peak_row=row;self.peak_column=column;}
+    }
 }
 impl FftComparison{
     fn merge(&mut self,other:Self){
@@ -468,21 +483,25 @@ pub fn verify_pal(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
     verify_pal_range(job,stop,count,0)
 }
 pub fn verify_pal_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
-    verify_pal_range_impl(job,stop,count,start,false,false,false)
+    verify_pal_range_impl(job,stop,count,start,false,false,false,false)
 }
 pub fn verify_pal_packed_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_packed_notch,"Packed notch comparison requires packed notch");
-    verify_pal_range_impl(job,stop,count,start,true,false,false)
+    verify_pal_range_impl(job,stop,count,start,true,false,false,false)
 }
 pub fn verify_pal_harmonic_range(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_harmonic_simd,"Harmonic SIMD comparison requires harmonic SIMD");
-    verify_pal_range_impl(job,stop,count,start,false,true,false)
+    verify_pal_range_impl(job,stop,count,start,false,true,false,false)
 }
 pub fn compare_pal_v6_baseline(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
     ensure!(job.options.pal_v6,"V6 baseline comparison requires PAL V6");
-    verify_pal_range_impl(job,stop,count,start,false,false,true)
+    verify_pal_range_impl(job,stop,count,start,false,false,true,false)
 }
-fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packed_only:bool,harmonic_only:bool,v6_baseline:bool)->Result<FftComparison>{
+pub fn compare_pal_v6_analysis(job:&Job,stop:&AtomicBool,count:usize,start:usize)->Result<FftComparison>{
+    ensure!(job.options.pal_v6_packed_analysis,"Packed analysis comparison requires packed analysis");
+    verify_pal_range_impl(job,stop,count,start,false,false,false,true)
+}
+fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packed_only:bool,harmonic_only:bool,v6_baseline:bool,v6_analysis:bool)->Result<FftComparison>{
     cancelled(stop)?;
     let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
     let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
@@ -493,7 +512,7 @@ fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packe
     let expected=(g.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
     let selected=job.options.resolved(System::PAL);
-    let reference=Corrector::new(g.clone(),if packed_only{Options{pal_packed_notch:false,..selected}}else if harmonic_only{Options{pal_harmonic_simd:false,..selected}}else if v6_baseline{Options{pal_v6:false,pal_fused_v3:true,pal_fused_v4:true,pal_fused_v5:true,pal_packed_highpass:true,pal_fused_analysis:true,pal_shared_analysis:true,pal_shared_chroma:true,..selected}}else{Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,pal_prefetch:false,pal_packed_notch:false,pal_harmonic_simd:false,pal_v6:false,fast_norm:false,..selected}})?;
+    let reference=Corrector::new(g.clone(),if packed_only{Options{pal_packed_notch:false,..selected}}else if harmonic_only{Options{pal_harmonic_simd:false,..selected}}else if v6_analysis{Options{pal_v6_packed_analysis:false,..selected}}else if v6_baseline{Options{pal_v6:false,pal_v6_packed_analysis:false,pal_fused_v3:true,pal_fused_v4:true,pal_fused_v5:true,pal_packed_highpass:true,pal_fused_analysis:true,pal_shared_analysis:true,pal_shared_chroma:true,..selected}}else{Options{fft_gaussian:false,fused_rows:false,pal_pair_cache:false,pal_fused_v4:false,pal_fused_pairs:false,pal_half_notch:false,pal_fused_v3:false,pal_fused_v5:false,pal_simd_sos:false,pal_packed_highpass:false,pal_sparse_phase:false,pal_pipeline:false,pal_fused_analysis:false,pal_shared_analysis:false,pal_shared_chroma:false,pal_prefetch:false,pal_packed_notch:false,pal_harmonic_simd:false,pal_v6:false,pal_v6_packed_analysis:false,fast_norm:false,..selected}})?;
     let candidate=Corrector::new(g.clone(),selected)?;
     let mut temp=tempfile::tempfile()?;
     {
@@ -509,13 +528,22 @@ fn verify_pal_range_impl(job:&Job,stop:&AtomicBool,count:usize,start:usize,packe
     let mut reader=BufReader::with_capacity(g.samples()*2,temp);
     let mut bytes=vec![0u8;g.samples()*2];
     let mut total=FftComparison::default();
-    process_range(&candidate,job,&chroma,&fields,start,end,start,stop,&mut IoTiming::default(),|_,out|{
+    let mut original=BufReader::new(File::open(&job.input)?);
+    let (top,bottom)=g.bounds();
+    process_range(&candidate,job,&chroma,&fields,start,end,start,stop,&mut IoTiming::default(),|field,out|{
         reader.read_exact(&mut bytes)?;
+        let input=read_field(&mut original,field,g.samples())?;
+        let valid:Vec<bool>=(0..g.height).map(|r|crate::valid_row(&fields[field],r)).collect();
         total.fields+=1;
         total.samples+=out.len() as u64;
-        for (p,&b) in bytes.chunks_exact(2).zip(&out){
+        for (i,(p,&b)) in bytes.chunks_exact(2).zip(&out).enumerate(){
+            let row=i/g.width;let x=i%g.width;
+            let inside=row>=top&&row<bottom&&x>g.x0&&x<g.x1;
+            let region=if !inside{2}else if !valid[row]{1}else{0};
+            if region!=0&&b!=input[i]{total.protected_changes+=1;}
             let a=u16::from_le_bytes([p[0],p[1]]);
             let d=a.abs_diff(b);
+            total.pal_regions[region].add(d,field,row,x);
             if d!=0{total.changed+=1;}
             total.max_difference=total.max_difference.max(d);
             total.squared_error+=(d as u128)*(d as u128);
