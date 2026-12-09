@@ -3,6 +3,24 @@ use num_complex::Complex64 as C;
 use rayon::prelude::*;
 use rustfft::FftPlanner;
 use std::ops::{Add, Mul};
+use std::cell::Cell;
+
+thread_local! {
+    static FIELD_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+// Disable splitting of indexed Rayon primitives when a field itself is a
+// work item. No extra thread pool is created; one Rayon worker owns a field.
+pub(crate) fn parallel_min_len() -> usize {
+    FIELD_WORKER.with(|v| if v.get() { usize::MAX } else { 1 })
+}
+pub(crate) fn field_worker<T>(f: impl FnOnce() -> T) -> T {
+    FIELD_WORKER.with(|flag| {
+        struct Reset<'a>(&'a Cell<bool>, bool);
+        impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(self.1); } }
+        let _reset = Reset(flag, flag.replace(true));
+        f()
+    })
+}
 
 #[derive(Clone, Copy)]
 pub struct Shape { pub h: usize, pub w: usize }
@@ -21,12 +39,12 @@ pub fn index(i: isize, n: usize, b: Boundary) -> usize {
         Boundary::Mirror => { let j=i.rem_euclid(2*(n-1)); if j<n {j as usize} else {(2*(n-1)-j) as usize} }
     }
 }
-pub fn map<T: Sync, U: Send>(a: &[T], f: impl Fn(&T)->U + Sync + Send) -> Vec<U> { a.par_iter().map(f).collect() }
+pub fn map<T: Sync, U: Send>(a: &[T], f: impl Fn(&T)->U + Sync + Send) -> Vec<U> { a.par_iter().with_min_len(parallel_min_len()).map(f).collect() }
 pub fn zip<T: Sync,U: Sync,V: Send>(a:&[T], b:&[U], f:impl Fn(&T,&U)->V+Sync+Send)->Vec<V> {
-    a.par_iter().zip(b).map(|(x,y)|f(x,y)).collect()
+    a.par_iter().with_min_len(parallel_min_len()).zip(b).map(|(x,y)|f(x,y)).collect()
 }
 pub fn transpose<T: Copy+Send+Sync>(a:&[T], s:Shape)->Vec<T> {
-    (0..s.len()).into_par_iter().map(|i|a[(i%s.h)*s.w+i/s.h]).collect()
+    (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(i%s.h)*s.w+i/s.h]).collect()
 }
 // Both supported sample types are represented as independent f64 lanes.
 pub trait GaussianSample: Copy + Default + Send + Sync + Add<Output=Self> + Mul<f64,Output=Self> {
@@ -124,7 +142,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
         // Reflected/nearest/mirrored indices retain the original tap order.
         let offsets:Vec<Vec<usize>>=(0..s.h).map(|y|(-radius..=radius).map(|j|index(y as isize+j,s.h,b)*s.w*T::LANES).collect()).collect();
         let src=T::lanes(a);
-        out.par_chunks_mut(s.w).zip(offsets.par_iter()).for_each(|(dst,offsets)|{
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(offsets.par_iter().with_min_len(parallel_min_len())).for_each(|(dst,offsets)|{
             convolve(src,T::lanes_mut(dst),offsets,&weights);
         });
     }else{
@@ -134,7 +152,7 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
         let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
             if (lo..hi).contains(&x){Vec::new()}else{(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
         }).collect();
-        out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)|{
             if hi>lo{convolve(T::lanes(row),T::lanes_mut(&mut dst[lo..hi]),&offsets,&weights);}
             for x in (0..lo).chain(hi..s.w){
                 let mut sum=T::default();
@@ -152,7 +170,7 @@ pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64>{
     let horizontal=|a:&[f64],s:Shape,r:usize| -> Vec<f64> {
         if r==0{return a.to_vec()}
         let mut out=vec![0.0;s.len()];
-        out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+        out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)|{
             for (x,v) in dst.iter_mut().enumerate(){
                 *v=row[x.saturating_sub(r)..=(x+r).min(s.w-1)].iter().copied().fold(f64::NEG_INFINITY,f64::max);
             }
@@ -162,7 +180,7 @@ pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64>{
     let a=horizontal(a,s,hx);
     if hy==0{return a}
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).enumerate().for_each(|(y,dst)|{
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(y,dst)|{
         dst.fill(f64::NEG_INFINITY);
         for r in y.saturating_sub(hy)..=(y+hy).min(s.h-1){
             for (d,&v) in dst.iter_mut().zip(&a[r*s.w..(r+1)*s.w]){*d=d.max(v);}
@@ -174,24 +192,24 @@ pub fn smooth(v:f64)->f64 {let v=v.clamp(0.0,1.0); v*v*(3.0-2.0*v)}
 pub fn u16_round(v:f64)->u16 {v.clamp(0.0,65535.0).round_ties_even() as u16}
 pub fn real(a:&[u16])->Vec<f64>{map(a,|&v|v as f64)}
 pub fn carrier(n:usize,cycles:f64)->Vec<C>{(0..n).map(|i|C::from_polar(1.0,-std::f64::consts::TAU*cycles*i as f64)).collect()}
-pub fn modulate(a:&[f64],c:&[C],s:Shape)->Vec<C>{a.par_iter().enumerate().map(|(i,&v)|c[i%s.w]*v).collect()}
+pub fn modulate(a:&[f64],c:&[C],s:Shape)->Vec<C>{a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,&v)|c[i%s.w]*v).collect()}
 pub fn env(a:&[f64],c:&[C],s:Shape,sigma:f64,b:Boundary)->Vec<C>{
     map(&gaussian(&modulate(a,c,s),s,sigma,false,b),|v|*v*2.0)
 }
 pub fn mag(a:&[C])->Vec<f64>{map(a,|v|v.norm())}
 pub fn highpass(a:&[f64],s:Shape,sigma:f64)->Vec<f64>{zip(a,&gaussian(a,s,sigma,false,Boundary::Reflect),|x,y|x-y)}
 pub fn line_mode(a:&[C],s:Shape,lag:usize)->Vec<C>{
-    a.par_iter().enumerate().map(|(i,&v)|{let r=i/s.w;let x=i%s.w;(v*2.0-a[((r+lag)%s.h)*s.w+x]-a[((r+s.h-lag)%s.h)*s.w+x])*0.25}).collect()
+    a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,&v)|{let r=i/s.w;let x=i%s.w;(v*2.0-a[((r+lag)%s.h)*s.w+x]-a[((r+s.h-lag)%s.h)*s.w+x])*0.25}).collect()
 }
 pub fn project(a:&[C],s:Shape,mode:f64)->Vec<C>{
     let rot=carrier(s.h,mode);
-    let modulated:Vec<_>=a.par_iter().enumerate().map(|(i,v)|*v*rot[i/s.w]).collect();
-    gaussian(&modulated,s,2.2,true,Boundary::Reflect).into_par_iter().enumerate().map(|(i,v)|v*rot[i/s.w].conj()).collect()
+    let modulated:Vec<_>=a.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,v)|*v*rot[i/s.w]).collect();
+    gaussian(&modulated,s,2.2,true,Boundary::Reflect).into_par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,v)|v*rot[i/s.w].conj()).collect()
 }
 pub fn hilbert_mag(a:&[f64],s:Shape)->Vec<f64>{
     let mut plan=FftPlanner::<f64>::new();let forward=plan.plan_fft_forward(s.w);let inverse=plan.plan_fft_inverse(s.w);
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)|{
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)|{
         let mut v:Vec<_>=row.iter().map(|&x|C::new(x,0.0)).collect();forward.process(&mut v);
         for (i,x) in v.iter_mut().enumerate(){
             if i==0 || (s.w%2==0 && i==s.w/2) {} else if i<=(s.w-1)/2 {*x*=2.0} else {*x=C::default()}
@@ -202,17 +220,17 @@ fn fft2(a:&mut [C],s:Shape,inverse:bool){
     let mut plan=FftPlanner::<f64>::new();
     let row=if inverse{plan.plan_fft_inverse(s.w)}else{plan.plan_fft_forward(s.w)};
     let col=if inverse{plan.plan_fft_inverse(s.h)}else{plan.plan_fft_forward(s.h)};
-    a.par_chunks_mut(s.w).for_each(|r|row.process(r));
-    let mut t=transpose(a,s);t.par_chunks_mut(s.h).for_each(|r|col.process(r));a.copy_from_slice(&transpose(&t,s.transpose()));
+    a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).for_each(|r|row.process(r));
+    let mut t=transpose(a,s);t.par_chunks_mut(s.h).with_min_len(parallel_min_len()).for_each(|r|col.process(r));a.copy_from_slice(&transpose(&t,s.transpose()));
 }
 pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     let p=Shape{h:s.h+48,w:s.w+192};
-    let mut v:Vec<_>=(0..p.len()).into_par_iter().map(|i| {
+    let mut v:Vec<_>=(0..p.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i| {
         let y=index((i/p.w) as isize-24,s.h,Boundary::Mirror);
         let x=index((i%p.w) as isize-96,s.w,Boundary::Mirror);C::new(a[y*s.w+x],0.0)
     }).collect();
     fft2(&mut v,p,false);
-    v.par_iter_mut().enumerate().for_each(|(i,z)| {
+    v.par_iter_mut().with_min_len(parallel_min_len()).enumerate().for_each(|(i,z)| {
         let y=i/p.w;let x=i%p.w;
         let fy=y.min(p.h-y) as f64/p.h as f64;
         let fx=x.min(p.w-x) as f64*fs/p.w as f64;
@@ -220,7 +238,7 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
         let m2=(-0.5*((fx-2.51)/0.24).powi(2)-0.5*((fy-0.5)/0.18).powi(2)).exp();
         *z*=1.0-(1.0-0.97*m1)*(1.0-0.97*m2);
     });fft2(&mut v,p,true);
-    (0..s.len()).into_par_iter().map(|i|v[(i/s.w+24)*p.w+i%s.w+96].re/p.len() as f64).collect()
+    (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|v[(i/s.w+24)*p.w+i%s.w+96].re/p.len() as f64).collect()
 }
 #[cfg(test)]
 mod tests {
@@ -239,7 +257,7 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
         if x>=r && x+r<s.w {Vec::new()} else {(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
     }).collect();
     let mut out=vec![T::default();s.len()];
-    out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)| {
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len())).for_each(|(dst,row)| {
         for (x,v) in dst.iter_mut().enumerate() {
             let mut sum=T::default();
             if x>=r && x+r<s.w {

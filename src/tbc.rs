@@ -2,6 +2,7 @@
 use crate::{Corrector,FieldMeta,Geometry,Options,Prepared,System};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
+use rayon::prelude::*;
 use std::{collections::BTreeMap,fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering},time::Instant};
 
 #[derive(Deserialize)]
@@ -11,7 +12,7 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options}
+pub struct Job {pub input:PathBuf,pub chroma:Option<PathBuf>,pub metadata:Option<PathBuf>,pub output:Option<PathBuf>,pub options:Options,pub parallel_fields:usize}
 #[derive(Clone,Debug)]
 pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},Chroma{done:u64,total:u64},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
@@ -44,10 +45,45 @@ fn check_paths(input:&[PathBuf],targets:&[PathBuf])->Result<()>{
     for p in targets{ensure!(!output_exists(p),"Will not overwrite: {}",p.display());}
     Ok(())
 }
-fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+pub fn effective_parallel_fields(system:System,requested:usize)->usize{
+    if system!=System::NTSC{return 1}
+    let workers=rayon::current_num_threads().max(1);
+    if requested==0{workers.min(8)}else{requested.min(workers).min(16).max(1)}
+}
+fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,batch_boundary:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let geometry=engine.geometry();
     let n=geometry.samples();let total=fields.len();
     let mut y=BufReader::new(File::open(&job.input)?);let mut c=BufReader::new(File::open(chroma)?);
+    let parallel=effective_parallel_fields(geometry.system,job.parallel_fields);
+    if parallel>1 {
+        // NTSC fields have no temporal dependency. Read a bounded batch,
+        // compute independently on the existing pool, and consume in order.
+        // Do not cross the warm-up boundary in a benchmark.
+        let mut i=start;
+        while i<end {
+            cancelled(stop)?;
+            let limit=if i<batch_boundary{end.min(batch_boundary)}else{end};
+            let next=i.saturating_add(parallel).min(limit);
+            let mut batch=Vec::with_capacity(next-i);
+            for k in i..next {
+                cancelled(stop)?;
+                batch.push((k,read_field(&mut y,k,n)?,read_field(&mut c,k,n)?));
+            }
+            let results:Vec<Result<Vec<u16>>>=batch.into_par_iter().map(|(k,a,b)|{
+                cancelled(stop)?;
+                crate::dsp::field_worker(||{
+                    let p=engine.prepare(&a,&b,&fields[k])?;
+                    Ok(engine.finish(&p,&[]))
+                })
+            }).collect();
+            for (k,result) in (i..next).zip(results){
+                cancelled(stop)?;
+                consume(k,result?)?;
+            }
+            i=next;
+        }
+        return Ok(());
+    }
     let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
         for i in start..end {
             cancelled(stop)?;
@@ -70,7 +106,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     Ok(())
 }
 #[derive(Debug)]
-pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64}
+pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64,pub parallel_fields:usize}
 /// Benchmark the actual streaming engine, including input reads and PAL
 /// look-ahead, but without producing any TBC output or copying chroma.
 pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Benchmark>{
@@ -85,12 +121,12 @@ pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Ben
     let count=count.min(total-warmup);
     let engine=Corrector::new(geometry.clone(),job.options)?;
     let mut started=Instant::now();
-    process_range(&engine,job,&chroma,&fields,0,warmup+count,stop,|i,corrected|{
+    process_range(&engine,job,&chroma,&fields,0,warmup+count,warmup,stop,|i,corrected|{
         std::hint::black_box(corrected);
         if i+1==warmup{started=Instant::now();}
         Ok(())
     })?;
-    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate()})
+    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields)})
 }
 
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
@@ -117,7 +153,7 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let started=Instant::now();
     {
         let mut writer=BufWriter::with_capacity(2*n,y_stage.as_file_mut());
-        process_range(&engine,job,&chroma,&fields,0,total,stop,|i,corrected|{
+        process_range(&engine,job,&chroma,&fields,0,total,0,stop,|i,corrected|{
             let mut bytes=Vec::with_capacity(2*n);for v in corrected{bytes.extend_from_slice(&v.to_le_bytes());}
             writer.write_all(&bytes)?;
             progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
