@@ -1,8 +1,8 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
-use vhs_crosshatch_fix::{tbc::{self,Progress}};
-use crate::report::{self,GuiThrottle,Reporter};
-enum Event{Progress(Progress,Option<String>),Finished(Result<PathBuf,String>)}
+use vhs_crosshatch_fix::tbc;
+use crate::{report,worker::{self,Update}};
+enum Event{Progress(worker::Event),Finished(Result<PathBuf,String>)}
 struct App {
     input:String,output:String,profile:String,
     status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
@@ -26,14 +26,10 @@ impl App {
         };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
         self.luma_summary.clear();
-        self.log=format!("CPU worker threads: {}\n",rayon::current_num_threads());
+        self.log.clear();
         std::thread::spawn(move||{
-            let mut throttle=GuiThrottle::new();
-            let mut reporter=Reporter::new();
-            let result=tbc::run(&job,&stop,|p|{
-                let forward=throttle.should_forward(&p);
-                let line=reporter.observe(&p);
-                if forward||line.is_some(){let _=tx.send(Event::Progress(p,line));}
+            let result=worker::supervise(&job,&stop,|p|{
+                let _=tx.send(Event::Progress(p));
             }).map_err(|e|format!("{e:#}"));
             let _=tx.send(Event::Finished(result));
         });
@@ -44,19 +40,20 @@ impl App {
         loop{match rx.try_recv(){Ok(e)=>events.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}
         let mut done=false;
         for e in events{match e{
-            Event::Progress(p,line)=>{
-                if let Some(line)=line{self.log.push_str(&line);self.log.push('\n');}
-                match p{
-                    Progress::Started{geometry,fields}=>{self.status=format!("{:?}: {fields} fields, CPU",geometry.system);},
-                    Progress::Fields{done,total,fields_per_second}=>{
+            Event::Progress(p)=>{
+                if let Some(line)=p.line{self.log.push_str(&line);self.log.push('\n');}
+                let Some(update)=p.update else{continue};
+                match update{
+                    Update::Started{system,fields}=>{self.status=format!("{system}: {fields} fields, CPU");},
+                    Update::Fields{done,total,fields_per_second}=>{
                         self.luma=done as f32/total.max(1) as f32;
                         self.status=format!("Fields {done}/{total} | {fields_per_second:.2} fields/s | ETA {:.0} s",total.saturating_sub(done) as f64/fields_per_second.max(0.001));
                     },
-                    Progress::LumaProfile{seconds,timing,..}=>{
-                        self.luma_summary=report::luma_summary(timing.fields,seconds);
+                    Update::LumaProfile{fields,seconds}=>{
+                        self.luma_summary=report::luma_summary(fields,seconds);
                     },
-                    Progress::Chroma{done,total}=>{self.chroma=done as f32/total.max(1) as f32;self.status=format!("Copy chroma: {:.1}%",100.0*self.chroma);},
-                    Progress::Completed{..}=>{},
+                    Update::Chroma{done,total}=>{self.chroma=done as f32/total.max(1) as f32;self.status=format!("Copy chroma: {:.1}%",100.0*self.chroma);},
+                    Update::Completed=>{},
                 }
             },
             Event::Finished(result)=>{

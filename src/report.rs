@@ -85,12 +85,10 @@ impl Reporter {
 
 /// Limit GUI traffic without changing the engine's per-field progress contract.
 /// Always forward the start, end and summary of each phase.
-#[cfg(any(feature = "gui", test))]
 pub struct GuiThrottle {
     last: Instant,
 }
 
-#[cfg(any(feature = "gui", test))]
 impl GuiThrottle {
     pub fn new() -> Self { Self { last: Instant::now() } }
 

@@ -4,6 +4,7 @@ use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use vhs_crosshatch_fix::tbc::{self,Progress};
 #[cfg(feature="gui")] mod gui;
 mod report;
+mod worker;
 
 #[cfg(all(windows,feature="gui"))]
 #[link(name="kernel32")]
@@ -49,6 +50,7 @@ fn run()->Result<()> {
         #[cfg(not(feature="gui"))] {bail!("Specify a TBC input or use --help.");}
     };
     let job=tbc::production_job(input,a.output)?;
+    if worker::requested(){return worker::run(&job);}
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
