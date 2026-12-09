@@ -48,7 +48,7 @@ fn check_paths(input:&[PathBuf],targets:&[PathBuf])->Result<()>{
 pub fn effective_parallel_fields(system:System,requested:usize)->usize{
     if system!=System::NTSC{return 1}
     let workers=rayon::current_num_threads().max(1);
-    if requested==0{workers.min(8)}else{requested.min(workers).min(16).max(1)}
+    if requested==0{workers.min(5)}else{requested.min(workers).min(16).max(1)}
 }
 // A batch contains only raw samples; at most one future batch is read
 // while the current batch is processed. No extra CPU filtering threads.
@@ -200,7 +200,7 @@ fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],sta
     Ok(())
 }
 #[derive(Debug)]
-pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64,pub parallel_fields:usize,pub io_timing:Option<IoTiming>}
+pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64,pub parallel_fields:usize,pub io_timing:Option<IoTiming>,pub options:Options}
 /// Benchmark the actual streaming engine, including input reads and PAL
 /// look-ahead, but without producing any TBC output or copying chroma.
 pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Benchmark>{
@@ -221,7 +221,7 @@ pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Ben
         if i+1==warmup{started=Instant::now();}
         Ok(())
     })?;
-    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields),io_timing:if timing.fields==count{Some(timing)}else{None}})
+    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate(),parallel_fields:effective_parallel_fields(geometry.system,job.parallel_fields),io_timing:if timing.fields==count{Some(timing)}else{None},options:engine.options()})
 }
 
 #[derive(Clone,Copy,Debug,Default)]
@@ -247,16 +247,20 @@ impl FftComparison{
 /// Compare both engines on the same real NTSC inputs without producing files.
 /// This is intentionally a separate operation from throughput benchmarking.
 pub fn verify_fft(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
-    compare_engines(job,stop,count,Options{fft_gaussian:false,..job.options},Options{fft_gaussian:true,..job.options})
+    let options=job.options.resolved(System::NTSC);
+    compare_engines(job,stop,count,Options{fft_gaussian:false,..options},Options{fft_gaussian:true,..options})
 }
 pub fn verify_fast(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
-    compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,symmetric_fir:false,fused_rows:false,..job.options},Options{fast_norm:true,..job.options})
+    let options=job.options.resolved(System::NTSC);
+    compare_engines(job,stop,count,Options{fft_gaussian:false,fast_norm:false,symmetric_fir:false,fused_rows:false,..options},Options{fast_norm:true,..options})
 }
 pub fn verify_fused(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
-    compare_engines(job,stop,count,Options{ntsc_r3:false,fused_rows:false,..job.options},Options{ntsc_r3:false,fused_rows:true,..job.options})
+    let options=job.options.resolved(System::NTSC);
+    compare_engines(job,stop,count,Options{ntsc_r3:false,fused_rows:false,..options},Options{ntsc_r3:false,fused_rows:true,..options})
 }
 pub fn verify_r4(job:&Job,stop:&AtomicBool,count:usize)->Result<FftComparison>{
-    compare_engines(job,stop,count,Options{ntsc_r3:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,fused_rows:false,..job.options},Options{ntsc_r3:false,..job.options})
+    let options=job.options.resolved(System::NTSC);
+    compare_engines(job,stop,count,Options{ntsc_r3:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,fused_rows:false,..options},Options{ntsc_r3:false,..options})
 }
 fn compare_engines(job:&Job,stop:&AtomicBool,count:usize,reference:Options,candidate:Options)->Result<FftComparison>{
     cancelled(stop)?;

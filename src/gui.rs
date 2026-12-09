@@ -9,7 +9,7 @@ struct App {
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),options:Options::default(),status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),options:Options{auto_r4:true,..Options::default()},status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
@@ -62,7 +62,10 @@ impl eframe::App for App{
                 ui.checkbox(&mut self.options.pal_temporal,"PAL V5 temporal correction");
                 ui.add(egui::Slider::new(&mut self.options.ntsc_strength,0.0..=1.0).text("NTSC strength"));
                 ui.checkbox(&mut self.options.ntsc_r3,"NTSC R3 reference (two-pass)");
-                ui.label(if self.options.ntsc_r3{"NTSC: R3 reference"}else{"NTSC: R4 single-pass candidate"});
+                ui.add_enabled_ui(!self.options.ntsc_r3,|ui|{
+                    ui.checkbox(&mut self.options.auto_r4,"Optimized R4 CPU engine");
+                });
+                ui.label(if self.options.ntsc_r3{"NTSC: R3 reference"}else if self.options.auto_r4{"NTSC: R4 optimized single-pass"}else{"NTSC: R4 original DSP"});
                 ui.add(egui::Slider::new(&mut self.options.ntsc_residual,0.0..=1.0).text(if self.options.ntsc_r3{"NTSC residual"}else{"NTSC weak-mode sensitivity"}));
                 ui.add(egui::Slider::new(&mut self.options.ntsc_coherent,0.0..=1.0).text("NTSC coherent (optional)"));
                 if ui.button("Start correction").clicked(){self.start();}

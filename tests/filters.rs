@@ -124,3 +124,15 @@ fn r4_fused_matches_accepted_math(){
         assert_eq!(reference.finish(&reference.prepare(&y,&c,&m).unwrap(),&[]),candidate.finish(&candidate.prepare(&y,&c,&m).unwrap(),&[]));
     }
 }
+
+#[test]
+fn application_defaults_resolve_by_system(){
+    let o=Options{auto_r4:true,..Options::default()};
+    let ntsc=Corrector::new(geometry(System::NTSC),o).unwrap().options();
+    assert!(ntsc.fft_gaussian && ntsc.fast_norm && ntsc.fused_rows);
+    assert!(!ntsc.symmetric_fir && !ntsc.auto_r4);
+    let pal=Corrector::new(geometry(System::PAL),o).unwrap().options();
+    assert!(!pal.fft_gaussian && !pal.fast_norm && !pal.fused_rows && pal.pal_temporal);
+    let r3=Corrector::new(geometry(System::NTSC),Options{ntsc_r3:true,..o}).unwrap().options();
+    assert!(r3.ntsc_r3 && !r3.fft_gaussian && !r3.fast_norm && !r3.fused_rows);
+}

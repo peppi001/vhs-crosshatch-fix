@@ -37,9 +37,21 @@ pub struct FieldMeta {
     #[serde(default, rename="dropOuts")] pub dropouts:Dropouts,
 }
 #[derive(Clone, Copy, Debug)]
-pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool,pub fast_norm:bool,pub symmetric_fir:bool,pub ntsc_r3:bool,pub fused_rows:bool}
-impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,ntsc_r3:false,fused_rows:false}}}
-impl Options {pub fn validate(&self)->anyhow::Result<()> {
+pub struct Options {pub ntsc_strength:f64,pub ntsc_coherent:f64,pub ntsc_residual:f64,pub pal_temporal:bool,pub fft_gaussian:bool,pub fast_norm:bool,pub symmetric_fir:bool,pub ntsc_r3:bool,pub fused_rows:bool,pub auto_r4:bool}
+impl Default for Options {fn default()->Self {Self{ntsc_strength:1.0,ntsc_coherent:0.0,ntsc_residual:1.0,pal_temporal:true,fft_gaussian:false,fast_norm:false,symmetric_fir:false,ntsc_r3:false,fused_rows:false,auto_r4:false}}}
+impl Options {
+    /// Resolve application defaults only for NTSC R4. Library defaults
+    /// retain the original numerical reference for embedding and tests.
+    pub fn resolved(mut self,system:System)->Self{
+        if self.auto_r4 && system==System::NTSC && !self.ntsc_r3{
+            self.fft_gaussian=true;
+            self.fast_norm=true;
+            self.fused_rows=true;
+        }
+        self.auto_r4=false;
+        self
+    }
+    pub fn validate(&self)->anyhow::Result<()> {
     anyhow::ensure!([self.ntsc_strength,self.ntsc_coherent,self.ntsc_residual].iter().all(|v|(0.0..=1.0).contains(v)),"NTSC strengths must be in 0..1");Ok(())
 }}
 fn valid_row(meta:&FieldMeta,r:usize)->bool{
@@ -53,8 +65,9 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 pub struct Corrector {geometry:Geometry,options:Options}
 pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
-    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;options.validate()?;anyhow::ensure!(!(options.fft_gaussian||options.fast_norm||options.symmetric_fir||options.fused_rows)||geometry.system==System::NTSC,"Experimental FFT Gaussian, fast norm, symmetric FIR and fused rows are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");Ok(Self{geometry,options})}
+    pub fn new(geometry:Geometry,options:Options)->anyhow::Result<Self>{geometry.validate()?;let options=options.resolved(geometry.system);options.validate()?;anyhow::ensure!(!(options.fft_gaussian||options.fast_norm||options.symmetric_fir||options.fused_rows)||geometry.system==System::NTSC,"Experimental FFT Gaussian, fast norm, symmetric FIR and fused rows are currently NTSC-only");anyhow::ensure!(!options.fused_rows||!options.ntsc_r3,"Fused rows require single-pass R4");Ok(Self{geometry,options})}
     pub fn geometry(&self)->&Geometry{&self.geometry}
+    pub fn options(&self)->Options{self.options}
     /// Prepare a field once. PAL temporal context may reuse this result.
     pub fn prepare(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<Prepared>{
         Ok(self.prepare_timed(y,c,meta)?.0)
