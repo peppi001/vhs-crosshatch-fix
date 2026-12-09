@@ -1,7 +1,7 @@
 """Public CLI/GUI entry point for VHS Crosshatch Fix."""
 import sys
 
-VERSION = '0.1.0-alpha.1'
+VERSION = '0.1.0-alpha.2'
 
 
 def main():

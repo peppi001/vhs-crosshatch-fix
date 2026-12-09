@@ -1,6 +1,6 @@
 # VHS Crosshatch Fix
 
-**0.1.0-alpha.1 — source/build candidate, not a released binary.**
+**0.1.0-alpha.2 — lean CUDA packaging candidate, not a released binary.**
 
 Targeted correction of periodic VHS luminance interference in unfiltered time-base-corrected Y/C files from tape-decode. This is a specialist restoration tool, not a general-purpose VHS denoiser. Keep the original RF and TBC files.
 
@@ -44,14 +44,16 @@ python tests/smoke.py --command python app.py
 python build.py
 ```
 
-CUDA candidate build (developer-only until redistribution and hardware validation):
+CUDA candidate build (developer-only until redistribution and hardware validation). Use a new virtual environment; the full CUDA Toolkit extra from alpha.1 must not be installed:
 
 ```sh
 python -m pip install -r requirements-cuda.txt
 python build.py --cuda
 ```
 
-Build output: `dist/cpu/vhs-crosshatch-fix/` or `dist/cuda/vhs-crosshatch-fix/`. Portable one-directory bundles are deliberate: no installer and no repeated extraction of large CUDA libraries. Build on a sufficiently old Linux distribution for the intended glibc baseline. The workflow builds on native Windows and Ubuntu 22.04; the workflow and frozen builds still require real execution and validation. CPU-path smoke tests do not validate CUDA kernels or NVRTC header discovery. For Windows double-click launches, the console may also be visible in this first build design.
+Alpha.2 packages only the CUDA runtime, NVRTC, cuFFT and nvJitLink wheels instead of the broad CuPy `[ctk]` extra. The default filters use custom kernels and FFTs, but actual GPU execution and optional library-based diagnostic paths need validation before release. If a CUDA feature needs an omitted library, do not silently substitute a different filter; report the missing dependency. Alpha.1's full bundle remains reproducible from commit `245bd7d2a4cf14f3a4798484591b0e80449dd91f`. Each build emits `BUNDLE-SIZE.txt` and logs its largest files. CPU and CUDA algorithm source is unchanged.
+
+Build output: `dist/cpu/vhs-crosshatch-fix/` or `dist/cuda/vhs-crosshatch-fix/`. Portable one-directory bundles are deliberate: no installer and no repeated extraction of large CUDA libraries. Build on a sufficiently old Linux distribution for the intended glibc baseline. The workflow builds on native Windows and Ubuntu 22.04; alpha.1 passed the workflow and frozen CPU-path tests; alpha.2 and GPU execution require validation. CPU-path smoke tests do not validate CUDA kernels or NVRTC header discovery. For Windows double-click launches, the console may also be visible in this first build design.
 
 ## Release gate
 

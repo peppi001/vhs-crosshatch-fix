@@ -19,6 +19,15 @@ def main():
     if a.cuda:
         md.version('cupy-cuda12x')
         packages.append('cupy-cuda12x')
+        # A contaminated build environment would silently undo the size reduction.
+        # Keep the full alpha.1 bundle available through its original commit.
+        unused = {'nvidia-cublas-cu12', 'nvidia-cusolver-cu12',
+                  'nvidia-cusparse-cu12', 'nvidia-curand-cu12'}
+        installed = {d.metadata.get('Name','').lower().replace('_','-')
+                     for d in md.distributions()}
+        if installed & unused:
+            raise RuntimeError('Lean CUDA build requires a clean environment; '
+                               'unexpected packages: ' + ', '.join(sorted(installed & unused)))
         # Preserve wheel layout without placing hundreds of header paths on
         # the Windows command line. The generated .spec receives the lists.
         for d in md.distributions():
@@ -79,6 +88,19 @@ coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name={name!r})
             dest=notices/package/Path(*[part for part in entry.parts if part not in ('..','.')])
             dest.parent.mkdir(parents=True,exist_ok=True)
             dest.write_bytes(src.read_bytes())
+    # Report actual uncompressed payload, including any unexpected duplicates.
+    entries = sorted(((f.stat().st_size, f.relative_to(output).as_posix())
+                      for f in output.rglob('*') if f.is_file()),
+                     reverse=True)
+    total = sum(size for size, _ in entries)
+    report = [f'Total bundle payload: {total:,} bytes',
+              'Bytes\tRelative path']
+    report += [f'{size}\t{path}' for size, path in entries]
+    (output/'BUNDLE-SIZE.txt').write_text('\n'.join(report)+'\n', encoding='utf-8')
+    print(f'Total bundle payload: {total / 1024**2:.1f} MiB')
+    print('Largest bundled files:')
+    for size, path in entries[:25]:
+        print(f'{size / 1024**2:10.1f} MiB  {path}')
     print('Dependency inventory and available notices collected; review before redistribution.')
     return 0
 
