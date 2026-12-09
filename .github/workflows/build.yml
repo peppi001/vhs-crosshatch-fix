@@ -1,0 +1,61 @@
+name: Candidate portable builds
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_artifact:
+        description: "Upload CUDA candidate (only after redistribution review)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+        variant: [cpu, cuda]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Install CUDA build dependencies
+        if: matrix.variant == 'cuda'
+        run: python -m pip install -r requirements-cuda.txt
+      - name: Source smoke test
+        run: python tests/smoke.py --command python app.py
+      - name: Build CPU bundle
+        if: matrix.variant == 'cpu'
+        run: python build.py
+      - name: Build CUDA candidate bundle
+        if: matrix.variant == 'cuda'
+        run: python build.py --cuda
+      - name: Frozen CPU-path smoke test (Windows)
+        if: runner.os == 'Windows'
+        run: python tests/smoke.py --command dist/${{ matrix.variant }}/vhs-crosshatch-fix/vhs-crosshatch-fix.exe
+      - name: Frozen CPU-path smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: python tests/smoke.py --command dist/${{ matrix.variant }}/vhs-crosshatch-fix/vhs-crosshatch-fix
+      - name: Package portable folder (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/${{ matrix.variant }}/vhs-crosshatch-fix" -DestinationPath "vhs-crosshatch-fix-windows-x64-${{ matrix.variant }}.zip"
+      - name: Package portable folder (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "vhs-crosshatch-fix-linux-x86_64-${{ matrix.variant }}.tar.gz" -C "dist/${{ matrix.variant }}" vhs-crosshatch-fix
+      - name: Upload candidate artifact
+        if: matrix.variant == 'cpu' || (github.event_name == 'workflow_dispatch' && inputs.cuda_artifact == true)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vhs-crosshatch-fix-${{ matrix.os }}-${{ matrix.variant }}
+          path: |
+            vhs-crosshatch-fix-*.zip
+            vhs-crosshatch-fix-*.tar.gz
+      # No automatic public release. GPU hardware validation remains required.
