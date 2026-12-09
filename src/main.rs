@@ -24,7 +24,7 @@ fn run()->Result<()> {
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
     let mut last=Instant::now();
     let mut last_done=0usize;
-    tbc::run_with_output_queue(&job,&stop,true,|p|match p{
+    tbc::run(&job,&stop,|p|match p{
         Progress::Started{geometry,fields}=>eprintln!("Profile: {:?} | {}x{} | {} fields | Backend: CPU (Rust)",geometry.system,geometry.width,geometry.height,fields),
         Progress::Fields{done,total,fields_per_second}=>{if done==1||done==total||last.elapsed()>=Duration::from_secs(5){
             let interval=last.elapsed().as_secs_f64().max(0.001);
