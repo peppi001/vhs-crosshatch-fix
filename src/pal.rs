@@ -150,6 +150,82 @@ fn v4_harmonic_simd(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usiz
             });
     }
 }
+// Three independent harmonics of the same row occupy three AVX lanes.
+// Each lane retains its own original SOS coefficients and initial state.
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx")]
+unsafe fn sos_harmonics_avx(v:&mut[[f64;4]]){
+    use std::arch::x86_64::*;
+    let p:[[__m256d;5];3]=std::array::from_fn(|section|
+        std::array::from_fn(|k|_mm256_setr_pd(SOS[0][section][k],SOS[1][section][k],SOS[2][section][k],0.0)));
+    let zi:[[__m256d;2];3]=std::array::from_fn(|section|
+        std::array::from_fn(|k|_mm256_setr_pd(ZI[0][section][k],ZI[1][section][k],ZI[2][section][k],0.0)));
+    for reverse in [false,true]{
+        let first=if reverse{v.len()-1}else{0};
+        let start=_mm256_loadu_pd(v[first].as_ptr());
+        let mut state=zi.map(|z|z.map(|x|_mm256_mul_pd(x,start)));
+        for j in 0..v.len(){
+            let i=if reverse{v.len()-1-j}else{j};
+            let mut a=_mm256_loadu_pd(v[i].as_ptr());
+            for n in 0..3{
+                let c=&p[n];let z=&mut state[n];
+                let y=_mm256_add_pd(_mm256_mul_pd(c[0],a),z[0]);
+                z[0]=_mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(c[1],a),_mm256_mul_pd(c[3],y)),z[1]);
+                z[1]=_mm256_sub_pd(_mm256_mul_pd(c[2],a),_mm256_mul_pd(c[4],y));
+                a=y;
+            }
+            _mm256_storeu_pd(v[i].as_mut_ptr(),a);
+        }
+    }
+}
+fn v4_harmonics_rows(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape){
+    let harmonics=[(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)];
+    if !avx_sos_available(){
+        for (h,sigma,k) in harmonics{v4_harmonic_rows(z,unit,gate,corr,s,h,sigma,k);}
+        return
+    }
+    #[cfg(target_arch="x86_64")]
+    {
+        let carr=harmonics.map(|(h,_,_)|carrier(s.w,h as f64*1.254/FS));
+        let filters=harmonics.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
+        let edge=21;
+        corr.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+            .for_each_init(||{
+                let scratch:[ComplexRowScratch;3]=std::array::from_fn(|h|filters[h].scratch());
+                (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
+                 vec![0.0;s.w],vec![[0.0;4];s.w+2*edge],scratch)
+            },|(refs,demod,coeff,pred,packed,scratch),(r,dst)|{
+                let start=r*s.w;
+                let gates=&gate[start..start+s.w];
+                if gates.iter().all(|&v|v==0.0){return}
+                let units=&unit[start..start+s.w];
+                let signal=&z[start..start+s.w];
+                for lane in 0..3{
+                    let (h,_,_)=harmonics[lane];
+                    for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(demod.iter_mut()).zip(units).zip(&carr[lane]).zip(signal){
+                        *reference=phase.conj()*u.powu(h as u32);
+                        *d=reference.conj()*a;
+                    }
+                    filters[lane].apply(demod,coeff,&mut scratch[lane]);
+                    for ((v,&a),&b) in pred.iter_mut().zip(coeff.iter()).zip(refs.iter()){
+                        *v=(a*b).re*2.0;
+                    }
+                    for j in 0..edge{packed[j][lane]=2.0*pred[0]-pred[edge-j];}
+                    for x in 0..s.w{packed[edge+x][lane]=pred[x];}
+                    for j in 1..=edge{packed[edge+s.w+j-1][lane]=2.0*pred[s.w-1]-pred[s.w-1-j];}
+                }
+                // Fourth lane stays zero. All three active lanes are
+                // overwritten above, including the reflected halo.
+                unsafe{sos_harmonics_avx(packed);}
+                for ((v,&g),p) in dst.iter_mut().zip(gates).zip(&packed[edge..edge+s.w]){
+                    // Preserve the original harmonic accumulation order.
+                    *v+=harmonics[0].2*g*p[0];
+                    *v+=harmonics[1].2*g*p[1];
+                    *v+=harmonics[2].2*g*p[2];
+                }
+            });
+    }
+}
 fn v2(y:&[u16],c:&[u16],g:&Geometry,half_notch:bool,fast:bool,packed_notch:bool)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
     let crop=|a:&[u16],offset:f64|->Vec<f64>{(0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|a[(24+i/s.w)*g.width+g.x0+i%s.w] as f64-offset).collect()};
@@ -327,7 +403,7 @@ fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
 fn chroma_v4(c:&[u16],s:Shape,fused:bool,fast:bool)->Vec<f64>{
     blur(&magnitudes(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused),fast),s,1.2,5.0,R)
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool,shared:Option<&mut Option<(Vec<f64>,Vec<f64>)>>,shared_chroma:Option<Vec<f64>>)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool,simd_sos:bool,fast:bool,sparse:bool,fused_analysis:bool,shared:Option<&mut Option<(Vec<f64>,Vec<f64>)>>,shared_chroma:Option<Vec<f64>>,harmonic_simd:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=shared_chroma.unwrap_or_else(||chroma_v4(c,s,fused,fast));
     let e=if sparse{
@@ -353,6 +429,10 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bo
     if let Some(slot)=shared{*slot=Some((chrom,amp));}
     if fused_analysis&&gate.iter().all(|&v|v==0.0){return v.to_vec()}
     let mut corr=vec![0.0;s.len()];
+    if harmonic_simd{
+        v4_harmonics_rows(&z,&unit,&gate,&mut corr,s);
+        return zip(&z,&corr,|a,b|u16_round(a-b))
+    }
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
         if simd_sos{
             v4_harmonic_simd(&z,&unit,&gate,&mut corr,s,h,sigma,k);
@@ -472,7 +552,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool,packed_notch:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool,half_notch:bool,fused_v3:bool,fused_v5:bool,simd_sos:bool,fast:bool,packed_hp:bool,sparse:bool,fused_analysis:bool,shared_analysis:bool,shared_chroma:bool,packed_notch:bool,harmonic_simd:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g,half_notch,fast,packed_notch);
@@ -484,7 +564,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     drop(z2);
     let began=Instant::now();
     let mut shared=None;
-    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis,if shared_analysis{Some(&mut shared)}else{None},chrom);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4,simd_sos,fast,sparse,fused_analysis,if shared_analysis{Some(&mut shared)}else{None},chrom,harmonic_simd);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -765,8 +845,8 @@ mod pal_fast_norm_tests{
         let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
         let m=FieldMeta::default();
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,false,false,false,false,false,false,false);
             let x=finish(&a,&[(&a,2)],&g);let y=finish(&b,&[(&b,2)],&g);
             assert!(x.iter().zip(y).all(|(&x,y)|x.abs_diff(y)<=1));
         });
@@ -867,8 +947,8 @@ mod shared_analysis_tests{
         let mut m=FieldMeta::default();
         m.dropouts.field_line.push(120);
         with_fft_gaussian(true,||{
-            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false,false,false);
-            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false);
+            let a=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,false,false,false,false);
+            let b=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false,false);
             assert_eq!(a.z,b.z);
             let t=a.temporal.as_ref().unwrap();let u=b.temporal.as_ref().unwrap();
             assert_eq!(t.lo,u.lo);assert_eq!(t.valid,u.valid);assert_eq!(t.es,u.es);
@@ -902,12 +982,36 @@ mod shared_chroma_tests{
             let b=v3_rows(&y,&half,&g,true);
             assert_eq!(a,b);
             for r in [0,21,285,312]{assert_eq!(&a[r*s.w..(r+1)*s.w],&y[r*s.w..(r+1)*s.w]);}
-            let p=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false);
-            let q=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,true,false);
+            let p=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,false,false,false);
+            let q=prepare(&y,&c,&m,&g,true,true,true,true,true,true,false,true,true,false,true,true,true,false,false);
             assert_eq!(p.temporal.as_ref().unwrap().ch,chrom);
             assert_eq!(q.temporal.as_ref().unwrap().ch,chrom);
             assert_eq!(p.temporal.as_ref().unwrap().valid,q.temporal.as_ref().unwrap().valid);
             assert_eq!(q.z.len(),s.len());
         });
+    }
+}
+
+#[cfg(test)]
+mod harmonic_simd_tests{
+    use super::*;
+    #[test]
+    fn three_harmonic_sos_matches_separate_rows(){
+        let s=Shape{h:11,w:1135};
+        let z:Vec<f64>=(0..s.len()).map(|i|28000.0+(i*71%5000) as f64).collect();
+        let unit:Vec<C>=(0..s.len()).map(|i|C::from_polar(0.9,(i*31%1000) as f64*0.02)).collect();
+        let gate:Vec<f64>=(0..s.len()).map(|i|if i/s.w==2||i%s.w<185{0.0}else{(i%100) as f64/100.0}).collect();
+        for fft in [false,true]{
+            with_fft_gaussian(fft,||{
+                let mut reference=vec![0.0;s.len()];
+                let mut actual=reference.clone();
+                for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+                    v4_harmonic_rows(&z,&unit,&gate,&mut reference,s,h,sigma,k);
+                }
+                v4_harmonics_rows(&z,&unit,&gate,&mut actual,s);
+                assert_eq!(reference,actual);
+                assert!(reference.iter().any(|v|v.abs()>1.0));
+            });
+        }
     }
 }
