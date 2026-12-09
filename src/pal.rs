@@ -16,24 +16,60 @@ const ZI:[[[f64;2];3];3]=[
 [[0.036191041131291415,-0.02783431293715098],[-0.03770115935468247,-0.037701159354682455],[0.0,0.0]],
 [[0.007806125623832542,-0.005741114389319634],[-0.009316243847223592,-0.009316243847223592],[0.0,0.0]],
 [[0.002944708224398306,-0.0019572644849096916],[-0.004454826447789355,-0.004454826447789357],[0.0,0.0]]];
+fn sos_row(row:&[f64],h:usize,v:&mut Vec<f64>){
+    let edge=21;
+    v.clear();
+    for j in (1..=edge).rev(){v.push(2.0*row[0]-row[j]);}
+    v.extend_from_slice(row);
+    for j in 1..=edge{v.push(2.0*row[row.len()-1]-row[row.len()-1-j]);}
+    for _ in 0..2 {
+        let start=v[0];let mut z=ZI[h];for a in &mut z{a[0]*=start;a[1]*=start;}
+        for a in v.iter_mut(){
+            for (p,state) in SOS[h].iter().zip(&mut z){
+                let y=p[0]**a+state[0];state[0]=p[1]**a-p[3]*y+state[1];state[1]=p[2]**a-p[4]*y;*a=y;
+            }
+        }
+        v.reverse();
+    }
+}
 fn sos(a:&[f64],s:Shape,h:usize)->Vec<f64>{
     let mut out=vec![0.0;s.len()];
     let edge=21;
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(s.w).with_min_len(parallel_min_len()))
         .for_each_init(||Vec::with_capacity(s.w+2*edge),|v,(dst,row)|{
-        v.clear();
-        for j in (1..=edge).rev(){v.push(2.0*row[0]-row[j]);}
-        v.extend_from_slice(row);
-        for j in 1..=edge{v.push(2.0*row[row.len()-1]-row[row.len()-1-j]);}
-        for _ in 0..2 {
-            let start=v[0];let mut z=ZI[h];for a in &mut z{a[0]*=start;a[1]*=start;}
-            for a in v.iter_mut() {
-                for (p,state) in SOS[h].iter().zip(&mut z){
-                    let y=p[0]**a+state[0];state[0]=p[1]**a-p[3]*y+state[1];state[1]=p[2]**a-p[4]*y;*a=y;
+            sos_row(row,h,v);
+            dst.copy_from_slice(&v[edge..edge+s.w]);
+        });out
+}
+// Fuse the harmonic reference, demodulation, Gaussian, reconstruction and
+// zero-phase SOS into row-local scratch. Preserve all horizontal context
+// (including the inactive video interval) for every nonzero gate row.
+fn v4_harmonic_rows(z:&[f64],unit:&[C],gate:&[f64],corr:&mut[f64],s:Shape,h:usize,sigma:f64,k:f64){
+    let carr=carrier(s.w,h as f64*1.254/FS);
+    let filter=ComplexRowFilter::new(s.w,sigma,R);
+    corr.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),filter.scratch()),
+            |(refs,demod,coeff,pred,sos_buf,scratch),(r,dst)|{
+                let start=r*s.w;
+                let gates=&gate[start..start+s.w];
+                // Finite 16-bit input and stable filters imply finite
+                // predictions. Zero gate means no correction on this row.
+                if gates.iter().all(|&v|v==0.0){return}
+                let units=&unit[start..start+s.w];
+                let signal=&z[start..start+s.w];
+                for ((((reference,d),&u),&phase),&a) in refs.iter_mut().zip(demod.iter_mut()).zip(units).zip(&carr).zip(signal){
+                    *reference=phase.conj()*u.powu(h as u32);
+                    *d=reference.conj()*a;
                 }
-            } v.reverse();
-        } dst.copy_from_slice(&v[edge..edge+s.w]);
-    });out
+                filter.apply(demod,coeff,scratch);
+                for ((v,&a),&b) in pred.iter_mut().zip(coeff.iter()).zip(refs.iter()){
+                    *v=(a*b).re*2.0;
+                }
+                sos_row(pred,h-1,sos_buf);
+                for ((v,&g),&p) in dst.iter_mut().zip(gates).zip(&sos_buf[21..21+s.w]){
+                    *v+=k*g*p;
+                }
+            });
 }
 fn v2(y:&[u16],c:&[u16],g:&Geometry)->Vec<u16>{
     let s=Shape{h:286,w:g.x1-g.x0};
@@ -62,7 +98,7 @@ fn v3(v:&[u16],c:&[u16],g:&Geometry,fused:bool)->Vec<u16>{
     let taper=blur(&mask,s,1.2,3.0,N);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|u16_round(z[i]-0.85*corr[i]*taper[i]*mask[i])).collect()
 }
-fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool)->Vec<u16>{
+fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool,fused_v4:bool)->Vec<u16>{
     let s=g.shape();let a=real(y);let z=real(v);
     let chrom=blur(&mag(&envelope(&real(c),&carrier(s.w,0.25),s,6.0,R,fused)),s,1.2,5.0,R);
     let q=line_mode(&envelope(&a,&carrier(s.w,1.254/FS),s,9.0,R,fused),s,2);
@@ -71,6 +107,10 @@ fn v4(y:&[u16],c:&[u16],v:&[u16],m:&FieldMeta,g:&Geometry,fused:bool)->Vec<u16>{
     let unit=map(&q,|v|*v/(v.norm()+1e-6));
     let mut corr=vec![0.0;s.len()];
     for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+        if fused_v4{
+            v4_harmonic_rows(&z,&unit,&gate,&mut corr,s,h,sigma,k);
+            continue;
+        }
         let carr=carrier(s.w,h as f64*1.254/FS);
         let refs:Vec<_>=unit.par_iter().with_min_len(parallel_min_len()).enumerate().map(|(i,v)|carr[i%s.w].conj()*v.powu(h as u32)).collect();
         let demod=zip(&z,&refs,|a,b|b.conj()**a);
@@ -88,7 +128,7 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;4],
 }
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
-pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool)->Prepared{
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,fused:bool,fused_v4:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     let z2=v2(y,c,g);
@@ -98,7 +138,7 @@ pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,temporal:bool,f
     let v3_seconds=began.elapsed().as_secs_f64();
     drop(z2);
     let began=Instant::now();
-    let z=v4(y,c,&z3,m,g,fused);
+    let z=v4(y,c,&z3,m,g,fused,fused_v4);
     let v4_seconds=began.elapsed().as_secs_f64();
     drop(z3);
     let mut stage_seconds=[v2_seconds,v3_seconds,v4_seconds,0.0];
@@ -190,4 +230,34 @@ pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:
         }
     });
     out
+}
+
+#[cfg(test)]
+mod v4_tests{
+    use super::*;
+    #[test]
+    fn fused_v4_harmonics_match_full_field(){
+        let s=Shape{h:9,w:1135};
+        let z:Vec<f64>=(0..s.len()).map(|i|28000.0+(i*71%5000) as f64).collect();
+        let unit:Vec<C>=(0..s.len()).map(|i|C::from_polar(0.9,(i*31%1000) as f64*0.02)).collect();
+        let gate:Vec<f64>=(0..s.len()).map(|i|if i/s.w==2||i%s.w<185{0.0}else{(i%100) as f64/100.0}).collect();
+        for fft in [false,true]{
+            with_fft_gaussian(fft,||{
+                let mut reference=vec![0.0;s.len()];
+                let mut candidate=reference.clone();
+                for (h,sigma,k) in [(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)]{
+                    let carr=carrier(s.w,h as f64*1.254/FS);
+                    let refs:Vec<_>=unit.iter().enumerate().map(|(i,v)|carr[i%s.w].conj()*v.powu(h as u32)).collect();
+                    let demod=zip(&z,&refs,|a,b|b.conj()**a);
+                    let coeff=gaussian(&demod,s,sigma,false,R);
+                    let pred=zip(&coeff,&refs,|a,b|(*a**b).re*2.0);
+                    let pred=sos(&pred,s,h-1);
+                    for i in 0..s.len(){reference[i]+=k*gate[i]*pred[i];}
+                    v4_harmonic_rows(&z,&unit,&gate,&mut candidate,s,h,sigma,k);
+                    assert_eq!(reference,candidate);
+                }
+                assert!(reference.iter().any(|v|v.abs()>1.0));
+            });
+        }
+    }
 }

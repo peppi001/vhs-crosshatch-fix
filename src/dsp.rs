@@ -293,6 +293,51 @@ fn gaussian_fft<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,b:Boundary,weights:&[
         });
     out
 }
+// A reusable horizontal complex Gaussian filter for row-local PAL V4.
+// The FIR/FFT selection, coefficients, padding and operation order match
+// gaussian() exactly. Scratch is private to each Rayon work item.
+pub(crate) struct ComplexRowFilter {
+    width:usize,radius:usize,weights:Vec<f64>,offsets:Vec<usize>,
+    left:Vec<usize>,right:Vec<usize>,plan:Option<Arc<GaussianFftPlan>>,
+}
+pub(crate) struct ComplexRowScratch {buf:Vec<C>,fft:Vec<C>}
+impl ComplexRowFilter {
+    pub(crate) fn new(width:usize,sigma:f64,b:Boundary)->Self{
+        assert!(width>0&&sigma>0.0);
+        let radius=(4.0*sigma+0.5) as isize;
+        let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+        let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
+        let plan=if sigma>=8.0&&width>=128&&FFT_GAUSSIAN.with(Cell::get){
+            Some(gaussian_fft_plan(width,sigma,&weights))
+        }else{None};
+        let left=(-radius..0).map(|j|index(j,width,b)).collect();
+        let right=(0..radius).map(|j|index(width as isize+j,width,b)).collect();
+        let offsets=(0..weights.len()).map(|j|j*2).collect();
+        Self{width,radius:radius as usize,weights,offsets,left,right,plan}
+    }
+    pub(crate) fn scratch(&self)->ComplexRowScratch{
+        let n=self.plan.as_ref().map_or(self.width+2*self.radius,|p|p.n);
+        let fft=self.plan.as_ref().map_or(0,|p|p.scratch_len);
+        ComplexRowScratch{buf:vec![C::default();n],fft:vec![C::default();fft]}
+    }
+    pub(crate) fn apply(&self,row:&[C],dst:&mut[C],scratch:&mut ComplexRowScratch){
+        let w=self.width;let r=self.radius;
+        assert_eq!(row.len(),w);assert_eq!(dst.len(),w);
+        let buf=&mut scratch.buf;
+        buf[r..r+w].copy_from_slice(row);
+        for (d,&i) in buf[..r].iter_mut().zip(&self.left){*d=row[i];}
+        for (d,&i) in buf[r+w..w+2*r].iter_mut().zip(&self.right){*d=row[i];}
+        if let Some(p)=&self.plan{
+            buf[w+2*r..].fill(C::default());
+            p.forward.process_with_scratch(buf,&mut scratch.fft);
+            for (v,&k) in buf.iter_mut().zip(&p.kernel){*v*=k;}
+            p.inverse.process_with_scratch(buf,&mut scratch.fft);
+            dst.copy_from_slice(&buf[r..r+w]);
+        }else{
+            gaussian_convolve(C::lanes(buf),C::lanes_mut(dst),&self.offsets,&self.weights,false);
+        }
+    }
+}
 pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Boundary)->Vec<T>{
     assert_eq!(a.len(),s.len());
     if sigma<=0.0 || s.len()==0 {return a.to_vec()}
