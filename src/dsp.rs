@@ -35,12 +35,21 @@ where T: Copy+Default+Send+Sync+Add<Output=T>+Mul<f64,Output=T> {
     let radius=(4.0*sigma+0.5) as isize;
     let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
     let sum:f64=weights.iter().sum(); for v in &mut weights {*v/=sum;}
-    let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()).collect();
+    let r=radius as usize;
+    let lookup:Vec<Vec<usize>>=(0..s.w).map(|x|{
+        if x>=r && x+r<s.w {Vec::new()} else {(-radius..=radius).map(|j|index(x as isize+j,s.w,b)).collect()}
+    }).collect();
     let mut out=vec![T::default();s.len()];
     out.par_chunks_mut(s.w).zip(a.par_chunks(s.w)).for_each(|(dst,row)| {
         for (x,v) in dst.iter_mut().enumerate() {
             let mut sum=T::default();
-            for (&i,&k) in lookup[x].iter().zip(&weights) {sum=sum+row[i]*k;}
+            if x>=r && x+r<s.w {
+                // Contiguous taps in the interior; identical left-to-right
+                // accumulation, without indirect indexing for every tap.
+                for (&sample,&k) in row[x-r..=x+r].iter().zip(&weights) {sum=sum+sample*k;}
+            } else {
+                for (&i,&k) in lookup[x].iter().zip(&weights) {sum=sum+row[i]*k;}
+            }
             *v=sum;
         }
     }); out

@@ -1,8 +1,8 @@
 # VHS Crosshatch Fix
 
-**0.2.0-alpha.1 — native Rust CPU port candidate, not a validated release.**
+**0.2.0-alpha.2 — CPU-only native Rust candidate, not a validated release.**
 
-Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. No Python, NumPy, SciPy, CuPy, CUDA Toolkit or Python bundler is required to build or run this CPU candidate. The original implementation remains in Git history.
+Phase-selective correction of periodic VHS luminance interference in PAL and NTSC tape-decode Y/C TBC files. A separate library API is intended for future integration into tape-decode-rs. CPU-only by design. No GPU compute runtime, Python environment or bundler is needed. The original implementation remains in Git history.
 
 ## Status
 
@@ -10,8 +10,8 @@ Phase-selective correction of periodic VHS luminance interference in PAL and NTS
 - NTSC R3: R2 and residual phase-selective correction ported to Rust.
 - CPU execution uses Rayon, RustFFT, and double-precision numerical primitives. Intermediate rounding and FFT operation order differ from the original; bit-exact equivalence and performance have **not** been established.
 - Shared library, TBC adapter, CLI and egui desktop GUI.
-- Native CUDA, asynchronous file I/O and Windows native chroma copy/offload are **not ported yet**. Chroma currently uses a bounded buffered copy. The `cuda` backend is explicitly rejected; `auto` selects CPU.
-- CI builds Windows x64 and Linux x86-64 native candidates and runs synthetic tests. Real footage regression, GUI runtime and GPU tests are separate release gates.
+- CPU-only execution is the permanent design. `--threads N` selects the worker count (0 = automatic); `--benchmark-fields N --warmup N` measures the real streaming engine without output files. Asynchronous file I/O and Windows native chroma copy/offload remain to be ported; chroma currently uses a bounded buffered copy.
+- CI builds Windows x64 and Linux x86-64 native candidates and runs synthetic tests. Real footage regression, CPU throughput and GUI runtime are separate release gates.
 
 ## Build and run
 
@@ -21,7 +21,7 @@ Developers: install Rust using rustup. For Linux desktop builds, use the system 
 cargo test --release --no-default-features
 cargo build --release
 cargo run --release -- --help
-cargo run --release -- recording.tbc --backend cpu
+cargo run --release -- recording.tbc --threads 0
 cargo run --release -- --gui
 ```
 
@@ -31,13 +31,14 @@ For users, extract the candidate binary archive from GitHub Actions. No Rust too
 
 ```powershell
 .\vhs-crosshatch-fix.exe "recording.tbc"
-.\vhs-crosshatch-fix.exe "recording.tbc" --backend cpu --output corrected.tbc
+.\vhs-crosshatch-fix.exe "recording.tbc" --threads 0 --output corrected.tbc
 ```
 
 Linux:
 
 ```sh
-./vhs-crosshatch-fix recording.tbc --backend cpu
+./vhs-crosshatch-fix recording.tbc
+./vhs-crosshatch-fix recording.tbc --benchmark-fields 200 --warmup 12 --threads 0
 ```
 
 Expected input triplet: `recording.tbc`, `recording_chroma.tbc`, `recording.tbc.json`. PAL/NTSC selection uses metadata. The output triplet is named `recording_CrosshatchFix*` by default. Luma is corrected; chroma and metadata are copied unchanged. Existing files are never intentionally overwritten; output is staged on the target filesystem. Cancellation is cooperative at field/copy boundaries.
@@ -52,7 +53,7 @@ Options: `--mode v4` disables the PAL temporal stage; `--ntsc-strength`, `--ntsc
 
 1. Compare both Rust profiles against the previously accepted reference outputs using private local files; report exact-match fraction, maximum difference, RMS and protected-area differences.
 2. Benchmark CPU and restore asynchronous I/O, native Windows copying, and robust cancellation under network I/O.
-3. Add native CUDA backend: ahead-of-time compiled kernels, driver-only runtime where feasible, minimal FFT implementation/dependency, no CUDA JIT compiler bundled. Validate GPU versus CPU numerically and benchmark on physical hardware.
+3. Profile and optimize CPU hot paths: contiguous Gaussian kernels, reusable buffers, cached FFT plans, SIMD where numerically safe and bounded field-level scheduling. Aim for 50 PAL / 59.94 NTSC fields/s on modern desktop CPUs; these are targets, not measured throughput. Preserve correction quality and control memory use.
 4. Test portable GUI/CLI on clean Windows and Linux systems, freeze dependencies with Cargo.lock, review licenses and package notices before release.
 
 No video, RF, TBC test recordings or screenshots are stored in the repository. Tests generate synthetic signals at runtime. Source license not yet selected. Original Python reference: commit `1b2266093e2fcca632b5b8a91ec56d16489ad9bc`. No public release is created automatically.

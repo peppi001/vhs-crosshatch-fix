@@ -44,6 +44,55 @@ fn check_paths(input:&[PathBuf],targets:&[PathBuf])->Result<()>{
     for p in targets{ensure!(!output_exists(p),"Will not overwrite: {}",p.display());}
     Ok(())
 }
+fn process_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],start:usize,end:usize,stop:&AtomicBool,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    let geometry=engine.geometry();
+    let n=geometry.samples();let total=fields.len();
+    let mut y=BufReader::new(File::open(&job.input)?);let mut c=BufReader::new(File::open(chroma)?);
+    let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
+        for i in start..end {
+            cancelled(stop)?;
+            cache.retain(|&k,_|k>=i.saturating_sub(4));
+            let indices:Vec<_>=if geometry.system==System::PAL&&job.options.pal_temporal {
+                [-4isize,-2,2,4].into_iter().filter_map(|d|i.checked_add_signed(d)).filter(|&k|k<total&&fields[k].is_first_field==fields[i].is_first_field&&!fields[k].is_duplicate_field&&!fields[i].is_duplicate_field).collect()
+            } else {Vec::new()};
+            for k in std::iter::once(i).chain(indices.iter().copied()){
+                cancelled(stop)?;
+                if let std::collections::btree_map::Entry::Vacant(slot)=cache.entry(k){
+                    let a=read_field(&mut y,k,n)?;let b=read_field(&mut c,k,n)?;
+                    slot.insert(engine.prepare(&a,&b,&fields[k])?);
+                }
+            }
+            let neighbors:Vec<_>=indices.iter().map(|&k|(&cache[&k],i.abs_diff(k))).collect();
+            let corrected=engine.finish(&cache[&i],&neighbors);
+            consume(i,corrected)?;
+        }
+
+    Ok(())
+}
+#[derive(Debug)]
+pub struct Benchmark {pub system:System,pub fields:usize,pub warmup:usize,pub seconds:f64,pub field_rate:f64}
+/// Benchmark the actual streaming engine, including input reads and PAL
+/// look-ahead, but without producing any TBC output or copying chroma.
+pub fn benchmark(job:&Job,stop:&AtomicBool,count:usize,warmup:usize)->Result<Benchmark>{
+    cancelled(stop)?;
+    let chroma=job.chroma.clone().unwrap_or_else(||companion(&job.input));
+    let meta=job.metadata.clone().unwrap_or_else(||append(&job.input,".json"));
+    let (geometry,fields)=load(&meta)?;
+    let total=fields.len();
+    let expected=(geometry.samples() as u64).checked_mul(total as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
+    for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
+    ensure!(warmup<total&&count>0,"Not enough fields after warm-up; reduce --warmup");
+    let count=count.min(total-warmup);
+    let engine=Corrector::new(geometry.clone(),job.options)?;
+    let mut started=Instant::now();
+    process_range(&engine,job,&chroma,&fields,0,warmup+count,stop,|i,corrected|{
+        std::hint::black_box(corrected);
+        if i+1==warmup{started=Instant::now();}
+        Ok(())
+    })?;
+    Ok(Benchmark{system:geometry.system,fields:count,warmup,seconds:started.elapsed().as_secs_f64().max(1e-9),field_rate:geometry.field_rate()})
+}
+
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
     cancelled(stop)?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");
@@ -66,32 +115,17 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let mut j_stage=tempfile::NamedTempFile::new_in(parent)?;
     progress(Progress::Started{geometry:geometry.clone(),fields:total});
     let started=Instant::now();
-    let mut y=BufReader::new(File::open(&job.input)?);let mut c=BufReader::new(File::open(&chroma)?);
-    let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
     {
         let mut writer=BufWriter::with_capacity(2*n,y_stage.as_file_mut());
-        for i in 0..total {
-            cancelled(stop)?;
-            cache.retain(|&k,_|k>=i.saturating_sub(4));
-            let indices:Vec<_>=if geometry.system==System::PAL&&job.options.pal_temporal {
-                [-4isize,-2,2,4].into_iter().filter_map(|d|i.checked_add_signed(d)).filter(|&k|k<total&&fields[k].is_first_field==fields[i].is_first_field&&!fields[k].is_duplicate_field&&!fields[i].is_duplicate_field).collect()
-            } else {Vec::new()};
-            for k in std::iter::once(i).chain(indices.iter().copied()){
-                cancelled(stop)?;
-                if let std::collections::btree_map::Entry::Vacant(slot)=cache.entry(k){
-                    let a=read_field(&mut y,k,n)?;let b=read_field(&mut c,k,n)?;
-                    slot.insert(engine.prepare(&a,&b,&fields[k])?);
-                }
-            }
-            let neighbors:Vec<_>=indices.iter().map(|&k|(&cache[&k],i.abs_diff(k))).collect();
-            let corrected=engine.finish(&cache[&i],&neighbors);
+        process_range(&engine,job,&chroma,&fields,0,total,stop,|i,corrected|{
             let mut bytes=Vec::with_capacity(2*n);for v in corrected{bytes.extend_from_slice(&v.to_le_bytes());}
             writer.write_all(&bytes)?;
             progress(Progress::Fields{done:i+1,total,fields_per_second:(i+1) as f64/started.elapsed().as_secs_f64().max(0.001)});
-        }
+            Ok(())
+        })?;
         writer.flush()?;
     }
-    drop(c);drop(y);drop(cache);cancelled(stop)?;
+    cancelled(stop)?;
     let mut src=BufReader::new(File::open(&chroma)?);let mut buf=vec![0u8;8*1024*1024];let mut done=0u64;
     progress(Progress::Chroma{done,total:expected});
     loop{

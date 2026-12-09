@@ -58,7 +58,7 @@ impl eframe::App for App{
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });
-                ui.separator();ui.label("Backend: CPU (Rayon). Native CUDA not available in this candidate.");
+                ui.separator();ui.label(format!("Backend: CPU (Rayon, {} worker threads)",rayon::current_num_threads()));
                 ui.checkbox(&mut self.options.pal_temporal,"PAL V5 temporal correction");
                 ui.add(egui::Slider::new(&mut self.options.ntsc_strength,0.0..=1.0).text("NTSC strength"));
                 ui.add(egui::Slider::new(&mut self.options.ntsc_residual,0.0..=1.0).text("NTSC residual"));

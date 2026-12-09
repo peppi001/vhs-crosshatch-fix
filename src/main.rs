@@ -5,18 +5,25 @@ use vhs_crosshatch_fix::{Options,tbc::{self,Job,Progress}};
 #[cfg(feature="gui")] mod gui;
 
 #[derive(Clone,Copy,Debug,ValueEnum)]
-enum Backend{Auto,Cpu,Cuda}
+enum Backend{Auto,Cpu}
 #[derive(Clone,Copy,Debug,ValueEnum)]
 enum Mode{V4,V5}
 #[derive(Parser,Debug)]
-#[command(version,about="Native VHS TBC crosshatch correction (Rust CPU port candidate)")]
+#[command(version,about="Native CPU-only VHS TBC crosshatch correction")]
 struct Cli{
     input:Option<PathBuf>,
     #[arg(long)] gui:bool,
     #[arg(short,long)] output:Option<PathBuf>,
     #[arg(long)] chroma:Option<PathBuf>,
     #[arg(long)] metadata:Option<PathBuf>,
-    #[arg(long,value_enum,default_value="auto")] backend:Backend,
+    /// Compatibility option: both auto and cpu select the native CPU engine.
+    #[arg(long,value_enum,default_value="cpu",hide=true)] backend:Backend,
+    /// Worker threads (0 = automatic).
+    #[arg(long,default_value_t=0)] threads:usize,
+    /// Benchmark N fields without writing output files.
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))] benchmark_fields:Option<u64>,
+    /// Unmeasured warm-up fields before benchmarking.
+    #[arg(long,default_value_t=12)] warmup:usize,
     #[arg(long,value_enum,default_value="v5")] mode:Mode,
     #[arg(long,default_value_t=1.0)] ntsc_strength:f64,
     #[arg(long,default_value_t=0.0)] ntsc_coherent:f64,
@@ -24,14 +31,26 @@ struct Cli{
 }
 fn run()->Result<()> {
     let a=Cli::parse();
+    if a.threads>0 {
+        rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global()?;
+    }
     if a.gui||a.input.is_none(){
+        if a.benchmark_fields.is_some(){bail!("Benchmark requires a TBC input.");}
         #[cfg(feature="gui")] {return gui::launch(a.input);}
         #[cfg(not(feature="gui"))] {bail!("GUI not built. Specify a TBC input or use --help.");}
     }
-    if matches!(a.backend,Backend::Cuda){bail!("Native CUDA backend has not been ported yet. Use --backend cpu.")}
+    let _=a.backend;
     let job=Job{input:a.input.unwrap(),output:a.output,chroma:a.chroma,metadata:a.metadata,options:Options{ntsc_strength:a.ntsc_strength,ntsc_coherent:a.ntsc_coherent,ntsc_residual:a.ntsc_residual,pal_temporal:matches!(a.mode,Mode::V5)}};
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
+    eprintln!("CPU worker threads: {}",rayon::current_num_threads());
+    if let Some(n)=a.benchmark_fields {
+        let n=usize::try_from(n)?;
+        let b=tbc::benchmark(&job,&stop,n,a.warmup)?;
+        println!("Profile: {:?} | Warm-up: {} | Measured: {} fields | Elapsed: {:.3} s",b.system,b.warmup,b.fields,b.seconds);
+        println!("Benchmark: {:.3} fields/s | {:.2}x real time (includes input reads; no output writes)",b.fields as f64/b.seconds,b.fields as f64/b.seconds/b.field_rate);
+        return Ok(());
+    }
     let mut last=Instant::now();
     tbc::run(&job,&stop,|p|match p{
         Progress::Started{geometry,fields}=>eprintln!("Profile: {:?} | {}x{} | {} fields | Backend: CPU (Rust)",geometry.system,geometry.width,geometry.height,fields),
