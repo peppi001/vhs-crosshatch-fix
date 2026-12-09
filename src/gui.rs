@@ -1,15 +1,15 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
-use vhs_crosshatch_fix::{Options,tbc::{self,Job,Progress}};
+use vhs_crosshatch_fix::{tbc::{self,Progress}};
 enum Event{Progress(Progress),Finished(Result<PathBuf,String>)}
 struct App {
-    input:String,output:String,profile:String,options:Options,
+    input:String,output:String,profile:String,
     status:String,luma:f32,chroma:f32,log:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),options:Options{auto_r4:true,..Options::default()},status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
@@ -19,7 +19,10 @@ impl App {
     fn start(&mut self){
         if self.input.trim().is_empty(){self.status="Select an input file.".into();return}
         self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();
-        let job=Job{input:PathBuf::from(self.input.trim()),output:if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))},chroma:None,metadata:None,parallel_fields:0,sync_io:false,options:self.options};
+        let output=if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))};
+        let job=match tbc::production_job(PathBuf::from(self.input.trim()),output){
+            Ok(job)=>job,Err(e)=>{self.status=format!("{e:#}");return;}
+        };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
         std::thread::spawn(move||{
             let result=tbc::run(&job,&stop,|p|{let _=tx.send(Event::Progress(p));}).map_err(|e|format!("{e:#}"));
@@ -60,15 +63,6 @@ impl eframe::App for App{
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });
                 ui.separator();ui.label(format!("Backend: CPU (Rayon, {} worker threads)",rayon::current_num_threads()));
-                ui.checkbox(&mut self.options.pal_temporal,"PAL V5 temporal correction");
-                ui.add(egui::Slider::new(&mut self.options.ntsc_strength,0.0..=1.0).text("NTSC strength"));
-                ui.checkbox(&mut self.options.ntsc_r3,"NTSC R3 reference (two-pass)");
-                ui.add_enabled_ui(!self.options.ntsc_r3,|ui|{
-                    ui.checkbox(&mut self.options.auto_r4,"Optimized R4 CPU engine");
-                });
-                ui.label(if self.options.ntsc_r3{"NTSC: R3 reference"}else if self.options.auto_r4{"NTSC: R4 optimized single-pass"}else{"NTSC: R4 original DSP"});
-                ui.add(egui::Slider::new(&mut self.options.ntsc_residual,0.0..=1.0).text(if self.options.ntsc_r3{"NTSC residual"}else{"NTSC weak-mode sensitivity"}));
-                ui.add(egui::Slider::new(&mut self.options.ntsc_coherent,0.0..=1.0).text("NTSC coherent (optional)"));
                 if ui.button("Start correction").clicked(){self.start();}
             });
             if ui.add_enabled(busy,egui::Button::new("Cancel")).clicked(){self.stop.store(true,Ordering::Relaxed);self.status="Cancellation requested…".into();}
