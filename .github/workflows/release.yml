@@ -1,5 +1,9 @@
 name: Release
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
   workflow_dispatch:
     inputs:
       publish:
@@ -17,6 +21,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Retry alpha.45 release with cross-platform README check'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -72,7 +77,8 @@ jobs:
           test -s staging/windows/vhs-crosshatch-fix.exe
           test -s staging/linux/vhs-crosshatch-fix
           test -s staging/windows/README.md
-          cmp staging/windows/README.md staging/linux/README.md
+          # Windows checkout may use CRLF while Linux uses LF.
+          diff -q --strip-trailing-cr staging/windows/README.md staging/linux/README.md
           # Actions artifact transport does not preserve executable modes.
           chmod 755 staging/linux/vhs-crosshatch-fix
           chmod 644 staging/linux/README.md
@@ -100,7 +106,7 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Transfer packages for publication
-        if: inputs.publish
+        if: inputs.publish || github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: release-packages
@@ -110,7 +116,7 @@ jobs:
 
   publish:
     needs: [prepare, package]
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: (inputs.publish || github.event_name == 'push') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
