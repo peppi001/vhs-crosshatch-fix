@@ -59,21 +59,21 @@ jobs:
         run: |
           target/release/vhs-crosshatch-fix --version
           target/release/vhs-crosshatch-fix --help
-      - name: Package native executable (Windows)
+      - name: Stage native executable (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Get-Item target/release/vhs-crosshatch-fix.exe | Select-Object Name,Length
-          Compress-Archive -Path target/release/vhs-crosshatch-fix.exe,README.md -DestinationPath vhs-crosshatch-fix-${{ steps.version.outputs.version }}-windows-x64.zip
-      - name: Package native executable (Linux)
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/vhs-crosshatch-fix.exe,README.md -Destination dist
+          Get-ChildItem dist | Select-Object Name,Length
+      - name: Stage native executable (Linux)
         if: runner.os == 'Linux'
         run: |
-          ls -lh target/release/vhs-crosshatch-fix
-          tar -czf vhs-crosshatch-fix-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz -C target/release vhs-crosshatch-fix -C ../.. README.md
+          mkdir -p dist
+          cp target/release/vhs-crosshatch-fix README.md dist/
+          ls -lh dist
       - uses: actions/upload-artifact@v4
         with:
-          name: vhs-crosshatch-fix-${{ steps.version.outputs.version }}-${{ matrix.platform }}-rust
+          name: vhs-crosshatch-fix-${{ steps.version.outputs.version }}-${{ matrix.platform }}
           if-no-files-found: error
-          path: |
-            vhs-crosshatch-fix-${{ steps.version.outputs.version }}-${{ matrix.platform }}.zip
-            vhs-crosshatch-fix-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+          path: dist/
