@@ -1,9 +1,5 @@
 name: Release
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/release.yml'
   workflow_dispatch:
     inputs:
       publish:
@@ -21,7 +17,6 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Retry alpha.45 release with cross-platform README check'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -106,7 +101,7 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Transfer packages for publication
-        if: inputs.publish || github.event_name == 'push'
+        if: inputs.publish
         uses: actions/upload-artifact@v4
         with:
           name: release-packages
@@ -116,7 +111,7 @@ jobs:
 
   publish:
     needs: [prepare, package]
-    if: (inputs.publish || github.event_name == 'push') && github.ref == 'refs/heads/main'
+    if: inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
