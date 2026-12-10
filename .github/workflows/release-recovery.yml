@@ -1,0 +1,65 @@
+name: Publish verified alpha.45 packages
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.event.head_commit.message == 'Publish verified alpha.45 packages from the current main commit'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: 4dd00dc9e8144d6d8abca12d1fe1e16fee7575b4
+      VERSION: 0.2.0-alpha.45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Confirm verified packages match the current source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git diff --exit-code "$SOURCE_SHA" "$GITHUB_SHA" -- . ':(exclude).github/workflows/**'
+          grep -Fx "version = \"$VERSION\"" Cargo.toml
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: packages
+          github-token: ${{ github.token }}
+          run-id: 48540975864
+      - name: Publish previously verified packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          if [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]] || gh release view "$tag" >/dev/null 2>&1; then
+            echo "Tag or release already exists." >&2
+            exit 1
+          fi
+          cd packages
+          win="vhs-crosshatch-fix-${VERSION}-windows-x64.zip"
+          linux="vhs-crosshatch-fix-${VERSION}-linux-x86_64.tar.gz"
+          sha256sum -c SHA256SUMS.txt
+          unzip -t "$win"
+          tar -tzf "$linux"
+          gh release create "$tag" "$win" "$linux" SHA256SUMS.txt \
+            --draft --target "$GITHUB_SHA" --title "VHS Crosshatch Fix $tag" \
+            --notes "Native Windows and Linux builds for PAL and NTSC VHS TBC correction. Verified build commit: $SOURCE_SHA. Release commit differs only in workflow files." \
+            --prerelease --latest=false
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "$tag" --dir "$tmp" --pattern "$win" --pattern "$linux" --pattern SHA256SUMS.txt
+          cmp SHA256SUMS.txt "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && sha256sum -c SHA256SUMS.txt)
+          gh release edit "$tag" --draft=false --latest=false
+          gh release view "$tag" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"

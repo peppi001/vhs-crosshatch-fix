@@ -131,6 +131,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # GITHUB_TOKEN cannot release a commit with workflow files that differ
+          # from the default branch. Fail clearly rather than publishing a different commit.
+          git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
+          if ! git diff --quiet "$GITHUB_SHA" refs/remotes/origin/main -- .github/workflows/; then
+            echo "Workflow files changed on main since the release started. Start a new release from main." >&2
+            exit 1
+          fi
           tag="v$VERSION"
           # Never replace an existing release or retarget an existing tag.
           existing=$(git ls-remote --tags origin "refs/tags/$tag")
