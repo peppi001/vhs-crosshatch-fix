@@ -1,5 +1,6 @@
 //! Native VHS crosshatch correction library; independent of CLI, GUI and TBC I/O.
 mod chroma_copy;
+mod preview_color;
 mod dsp;
 mod ntsc;
 mod pal;

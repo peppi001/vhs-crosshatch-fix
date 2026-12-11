@@ -10,27 +10,31 @@ pub enum Action {Keep,Close,Apply(PalSettings)}
 pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
-    shown:Option<Request>,preview:Option<Preview>,textures:Option<[egui::TextureHandle;3]>,
-    view:View,split:f32,zoom:f32,preview_height:f32,status:String,
+    shown:Option<Request>,preview:Option<Preview>,textures:Option<[egui::TextureHandle;3]>,color_textures:Option<[egui::TextureHandle;2]>,
+    view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,status:String,
 }
 impl Editor {
     pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
         let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme};
-        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,status:String::new()})
+        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
     fn update_textures(&mut self,ctx:&egui::Context,p:Preview){
         let size=[p.width,p.height];
-        let to_gray=|v:u16|(((v as f64-14745.6)/(59417.6-14745.6)*255.0).round().clamp(0.0,255.0)) as u8;
+        let to_gray=|v:u16|(((v as f64-p.black)/(p.white-p.black)*255.0).round().clamp(0.0,255.0)) as u8;
         let a:Vec<_>=p.original.iter().copied().map(to_gray).collect();
         let b:Vec<_>=p.corrected.iter().copied().map(to_gray).collect();
-        let d:Vec<_>=p.original.iter().zip(&p.corrected).map(|(&a,&b)|(128.0+(a as f64-b as f64)*4.0/175.184).round().clamp(0.0,255.0) as u8).collect();
+        let d:Vec<_>=p.original.iter().zip(&p.corrected).map(|(&a,&b)|(128.0+(a as f64-b as f64)*4.0*255.0/(p.white-p.black)).round().clamp(0.0,255.0) as u8).collect();
         self.textures=Some([
             ctx.load_texture("original",egui::ColorImage::from_gray(size,&a),egui::TextureOptions::NEAREST),
             ctx.load_texture("corrected",egui::ColorImage::from_gray(size,&b),egui::TextureOptions::NEAREST),
             ctx.load_texture("difference",egui::ColorImage::from_gray(size,&d),egui::TextureOptions::NEAREST),
+        ]);
+        self.color_textures=p.color.as_ref().map(|c|[
+            ctx.load_texture("original_color",egui::ColorImage::from_rgb(size,&c.original_rgb),egui::TextureOptions::NEAREST),
+            ctx.load_texture("corrected_color",egui::ColorImage::from_rgb(size,&c.corrected_rgb),egui::TextureOptions::NEAREST),
         ]);
         self.preview=Some(p);
     }
@@ -43,12 +47,12 @@ impl Editor {
                     self.shown=Some(request);
                     match result{
                         Ok(p)=>{self.update_textures(ctx,p);self.status="Preview ready".into();},
-                        Err(e)=>{self.status=e;self.textures=None;self.preview=None;},
+                        Err(e)=>{self.status=e;self.textures=None;self.color_textures=None;self.preview=None;},
                     }
                 }
             },
             Some(Err(mpsc::TryRecvError::Disconnected))=>{
-                self.pending=None;self.shown=Some(self.request);self.status="Preview worker stopped".into();self.textures=None;
+                self.pending=None;self.shown=Some(self.request);self.status="Preview worker stopped".into();self.textures=None;self.color_textures=None;self.preview=None;
             },
             _=>{},
         }
@@ -67,7 +71,11 @@ impl Editor {
         let mut open=true;let mut action=Action::Keep;
         egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1200.0,880.0]).vscroll(true).show(ctx,|ui|{
             let is_pal=self.source.geometry().system==System::PAL;
-            ui.label("Real TBC luma preview • single field • nearest-neighbor pixels");
+            ui.label("Real TBC preview • single field • nearest-neighbor pixels");
+            ui.horizontal(|ui|{
+                ui.checkbox(&mut self.show_color,"Color preview");
+                ui.label(if !self.show_color{"Luma only"}else if self.color_textures.is_some(){"Burst-locked color (experimental)"}else{"No color lock / waiting for preview"});
+            });
             if is_pal{
                 ui.checkbox(&mut self.request.extreme,"Preview PAL Extreme (factory)")
                     .on_hover_text("Preview only. Select PAL Extreme in the main window for full processing.");
@@ -137,20 +145,22 @@ impl Editor {
                     .drag_to_scroll(self.view!=View::Split)
                     .show(ui,|ui|{
                 if let Some(t)=&self.textures{
+                    let color=if self.show_color{self.color_textures.as_ref()}else{None};
+                    let ids=[color.map_or(t[0].id(),|c|c[0].id()),color.map_or(t[1].id(),|c|c[1].id()),t[2].id()];
                     if self.view==View::SideBySide{
-                        ui.horizontal(|ui|{ui.vertical(|ui|{ui.label("Original");ui.image((t[0].id(),size));});ui.vertical(|ui|{ui.label("Corrected");ui.image((t[1].id(),size));});});
+                        ui.horizontal(|ui|{ui.vertical(|ui|{ui.label("Original");ui.image((ids[0],size));});ui.vertical(|ui|{ui.label("Corrected");ui.image((ids[1],size));});});
                     }else if self.view==View::Split{
                         let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
                         if response.dragged()||response.clicked(){if let Some(pos)=response.interact_pointer_pos(){self.split=((pos.x-rect.left())/rect.width()).clamp(0.0,1.0);}}
                         let x=rect.left()+rect.width()*self.split;
                         let uv=egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0));
-                        ui.painter().image(t[1].id(),rect,uv,egui::Color32::WHITE);
+                        ui.painter().image(ids[1],rect,uv,egui::Color32::WHITE);
                         let left=egui::Rect::from_min_max(rect.min,egui::pos2(x,rect.bottom()));
-                        ui.painter().with_clip_rect(left.intersect(ui.clip_rect())).image(t[0].id(),rect,uv,egui::Color32::WHITE);
+                        ui.painter().with_clip_rect(left.intersect(ui.clip_rect())).image(ids[0],rect,uv,egui::Color32::WHITE);
                         ui.painter().line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],egui::Stroke::new(1.5,egui::Color32::WHITE));
                     }else{
                         let i=match self.view{View::Original=>0,View::Difference=>2,_=>1};
-                        ui.image((t[i].id(),size));
+                        ui.image((ids[i],size));
                     }
                 }else if self.view==View::SideBySide{
                     ui.horizontal(|ui|{

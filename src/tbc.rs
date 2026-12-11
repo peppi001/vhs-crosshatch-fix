@@ -2,12 +2,14 @@
 use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
+pub use crate::preview_color::ColorPreview;
+use crate::preview_color::Levels;
 use rayon::prelude::*;
 use std::{collections::{BTreeMap,BTreeSet},fs::{self,File},io::{BufReader,BufWriter,Read,Write,Seek,SeekFrom},path::{Path,PathBuf},sync::{atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64,active_video_start:usize,active_video_end:usize,number_of_sequential_fields:usize}
+struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64,active_video_start:usize,active_video_end:usize,number_of_sequential_fields:usize,#[serde(default)] black_16b_ire:Option<f64>,#[serde(default)] white_16b_ire:Option<f64>,#[serde(default)] colour_burst_start:Option<usize>,#[serde(default)] colour_burst_end:Option<usize>}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
@@ -21,7 +23,8 @@ fn sibling(p:&Path,s:&str)->PathBuf{
 }
 pub fn default_output(p:&Path)->PathBuf{sibling(p,"_CrosshatchFix.tbc")}
 fn companion(p:&Path)->PathBuf{sibling(p,"_chroma.tbc")}
-fn load(path:&Path)->Result<(Geometry,Vec<FieldMeta>)>{
+fn load(path:&Path)->Result<(Geometry,Vec<FieldMeta>)>{let (g,m,_)=load_preview_metadata(path)?;Ok((g,m))}
+fn load_preview_metadata(path:&Path)->Result<(Geometry,Vec<FieldMeta>,Levels)>{
     let bytes=fs::read(path).with_context(||format!("Read metadata: {}",path.display()))?;
     let bytes=bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes);
     let m:Metadata=serde_json::from_slice(bytes).context("Invalid TBC JSON metadata")?;
@@ -29,7 +32,12 @@ fn load(path:&Path)->Result<(Geometry,Vec<FieldMeta>)>{
     let g=Geometry{system:p.system,width:p.field_width,height:p.field_height,sample_rate:p.sample_rate,x0:p.active_video_start,x1:p.active_video_end};
     g.validate()?;
     ensure!(!m.fields.is_empty()&&m.fields.len()==p.number_of_sequential_fields,"Inconsistent field count");
-    Ok((g,m.fields))
+    let (black,white)=match (p.black_16b_ire,p.white_16b_ire){
+        (Some(b),Some(w)) if b.is_finite()&&w.is_finite()&&w>b=>(b,w),
+        _=>(14745.6,59417.6),
+    };
+    let levels=Levels{black,white,burst_start:p.colour_burst_start,burst_end:p.colour_burst_end};
+    Ok((g,m.fields,levels))
 }
 pub fn inspect(input:&Path)->Result<(Geometry,usize)>{let (g,m)=load(&append(input,".json"))?;Ok((g,m.len()))}
 
@@ -45,15 +53,15 @@ pub fn production_job_with_settings(input:PathBuf,output:Option<PathBuf>,pal_ext
     Ok(Job{input,output,pal_extreme,pal_settings})
 }
 /// Random-access preview using the exact production corrector and neighbor selection.
-pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>}
-pub struct Preview {pub width:usize,pub height:usize,pub original:Vec<u16>,pub corrected:Vec<u16>}
+pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>,levels:Levels}
+pub struct Preview {pub width:usize,pub height:usize,pub original:Vec<u16>,pub corrected:Vec<u16>,pub color:Option<ColorPreview>,pub black:f64,pub white:f64}
 impl PreviewSource {
     pub fn open(input:PathBuf)->Result<Self>{
         let chroma=companion(&input);
-        let (geometry,fields)=load(&append(&input,".json"))?;
+        let (geometry,fields,levels)=load_preview_metadata(&append(&input,".json"))?;
         let expected=(geometry.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
         for p in [&input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
-        Ok(Self{input,chroma,geometry,fields})
+        Ok(Self{input,chroma,geometry,fields,levels})
     }
     pub fn geometry(&self)->&Geometry{&self.geometry}
     pub fn field_count(&self)->usize{self.fields.len()}
@@ -79,8 +87,11 @@ impl PreviewSource {
         let corrected=engine.finish(&p,&refs);
         let g=&self.geometry;
         let (top,bottom)=g.bounds();
-        let crop=|samples:&[u16]|(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect();
-        Ok(Preview{width:g.x1-g.x0,height:bottom-top,original:crop(&y),corrected:crop(&corrected)})
+        let crop=|samples:&[u16]|->Vec<u16>{(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect()};
+        let original=crop(&y);
+        let corrected=crop(&corrected);
+        let color=crate::preview_color::decode(g,self.levels,&c,&original,&corrected);
+        Ok(Preview{width:g.x1-g.x0,height:bottom-top,original,corrected,color,black:self.levels.black,white:self.levels.white})
     }
 }
 fn cancelled(stop:&AtomicBool)->Result<()>{ensure!(!stop.load(Ordering::Relaxed),"Cancelled");Ok(())}
