@@ -81,6 +81,20 @@ impl Editor {
                 self.request.field=n-1;
                 ui.label(format!("/ {max}"));
             });
+            // The seek bar uses the entire recording, while the field input
+            // and Previous/Next retain exact single-field navigation.
+            let max=self.source.field_count();
+            let mut field=self.request.field+1;
+            ui.scope(|ui|{
+                ui.spacing_mut().slider_width=(ui.available_width()-8.0).max(40.0);
+                ui.add_enabled(max>1,egui::Slider::new(&mut field,1..=max).show_value(false));
+            });
+            self.request.field=field-1;
+            let rate=self.source.geometry().field_rate();
+            let ms=(self.request.field as f64*1000.0/rate).round() as u64;
+            let total_ms=(max as f64*1000.0/rate).round() as u64;
+            let time=|ms:u64|format!("{:02}:{:02}:{:02}.{:03}",ms/3_600_000,ms/60_000%60,ms/1000%60,ms%1000);
+            ui.label(format!("Position: {} / {}   |   Field {} / {}",time(ms),time(total_ms),field,max));
             ui.horizontal(|ui|{
                 ui.selectable_value(&mut self.view,View::Original,"Original");
                 ui.selectable_value(&mut self.view,View::Corrected,"Corrected");
@@ -90,11 +104,21 @@ impl Editor {
                 ui.add(egui::Slider::new(&mut self.zoom,0.5..=4.0).text("Zoom"));
             });
             if self.view==View::Split{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Original / corrected"));}
-            if let Some(t)=&self.textures{
-                if self.shown!=Some(self.request){ui.label("Previous preview (updating…)");}
-                // Display a single field with vertical line doubling and a 4:3 image aspect.
-                let size=egui::vec2(640.0*self.zoom,480.0*self.zoom);
-                egui::ScrollArea::both().id_salt("preview_image").max_height(380.0).show(ui,|ui|{
+            // Always reserve one fixed-height status row, including errors.
+            // Never insert/remove a widget when a preview request is pending.
+            let status=if self.shown!=Some(self.request){
+                if self.textures.is_some(){"Previous preview (updating…)"}else{"Calculating preview…"}
+            }else{self.status.as_str()};
+            let row_height=ui.text_style_height(&egui::TextStyle::Body);
+            ui.add_sized([ui.available_width(),row_height],egui::Label::new(status).truncate())
+                .on_hover_text(status);
+            // Keep the viewport footprint identical before, during and after
+            // rendering (including the first result and a failed request).
+            let size=egui::vec2(640.0*self.zoom,480.0*self.zoom);
+            egui::ScrollArea::both().id_salt("preview_image")
+                .auto_shrink([false,false]).min_scrolled_height(380.0).max_height(380.0)
+                .show(ui,|ui|{
+                if let Some(t)=&self.textures{
                     if self.view==View::SideBySide{
                         ui.horizontal(|ui|{ui.vertical(|ui|{ui.label("Original");ui.image((t[0].id(),size));});ui.vertical(|ui|{ui.label("Corrected");ui.image((t[1].id(),size));});});
                     }else if self.view==View::Split{
@@ -110,9 +134,15 @@ impl Editor {
                         let i=match self.view{View::Original=>0,View::Difference=>2,_=>1};
                         ui.image((t[i].id(),size));
                     }
-                });
-            }
-            ui.label(&self.status);
+                }else if self.view==View::SideBySide{
+                    ui.horizontal(|ui|{
+                        ui.vertical(|ui|{ui.label("Original");ui.allocate_exact_size(size,egui::Sense::hover());});
+                        ui.vertical(|ui|{ui.label("Corrected");ui.allocate_exact_size(size,egui::Sense::hover());});
+                    });
+                }else{
+                    ui.allocate_exact_size(size,egui::Sense::hover());
+                }
+            });
             ui.separator();
             if self.editable(){
                 ui.heading("PAL Detail / Custom notch");
