@@ -1,7 +1,7 @@
 use anyhow::{Result,bail};
 use clap::Parser;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use vhs_crosshatch_fix::{PalSettings,tbc::{self,Progress}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,tbc::{self,Progress}};
 #[cfg(feature="gui")] mod gui;
 #[cfg(feature="gui")] mod editor;
 mod report;
@@ -48,6 +48,11 @@ struct Cli{
     /// Load custom PAL Detail settings from a JSON profile.
     #[arg(long,requires="input",conflicts_with_all=["pal_extreme","profile_json"])] profile:Option<PathBuf>,
     #[arg(long,hide=true,requires="input",conflicts_with="pal_extreme")] profile_json:Option<String>,
+    /// Enable default motion-adaptive luma noise reduction.
+    #[arg(long,requires="input",conflicts_with_all=["noise_profile","noise_json"])] noise_reduction:bool,
+    /// Load luma noise reduction settings from JSON.
+    #[arg(long,requires="input",conflicts_with="noise_json")] noise_profile:Option<PathBuf>,
+    #[arg(long,hide=true,requires="input")] noise_json:Option<String>,
 }
 fn run()->Result<()> {
     let a=Cli::parse();
@@ -62,12 +67,19 @@ fn run()->Result<()> {
         (None,None)=>None,
         _=>bail!("Invalid profile arguments"),
     };
-    let job=tbc::production_job_with_settings(input,a.output,a.pal_extreme,profile)?;
+    let mut job=tbc::production_job_with_settings(input,a.output,a.pal_extreme,profile)?;
+    job.noise=match (a.noise_profile,a.noise_json){
+        (Some(path),None)=>NoiseSettings::from_json(&std::fs::read_to_string(path)?)?,
+        (None,Some(json)) if worker::requested()=>NoiseSettings::from_json(&json)?,
+        (None,None)=>NoiseSettings{enabled:a.noise_reduction,..Default::default()},
+        _=>bail!("Invalid noise profile arguments"),
+    };
     if worker::requested(){return worker::run(&job);}
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
     if let Some(p)=job.pal_settings{eprintln!("Custom PAL settings: {}",serde_json::to_string(&p)?);}
+    if job.noise.active(){eprintln!("Luma DNR: {}",serde_json::to_string(&job.noise)?);}
     let mut reporter=report::Reporter::new();
     tbc::run(&job,&stop,|p|{
         if let Some(line)=reporter.observe(&p){

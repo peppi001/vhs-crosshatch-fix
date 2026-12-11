@@ -1,12 +1,12 @@
 //! Experimental asynchronous luma preview and PAL notch editor.
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,mpsc}};
-use vhs_crosshatch_fix::{PalSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
 #[derive(Clone,Copy,PartialEq)]
-struct Request {field:usize,settings:Option<PalSettings>,extreme:bool}
+struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum View {Original,Corrected,Split,Difference,SideBySide}
-pub enum Action {Keep,Close,Apply(PalSettings)}
+pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings)}
 pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
@@ -14,10 +14,10 @@ pub struct Editor {
     view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,status:String,
 }
 impl Editor {
-    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>)->anyhow::Result<Self>{
+    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
-        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme};
+        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise};
         Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
@@ -61,7 +61,7 @@ impl Editor {
             let (tx,rx)=mpsc::channel();
             self.pending=Some(rx);self.status="Calculating preview…".into();
             std::thread::spawn(move||{
-                let result=source.render(request.field,request.extreme,request.settings).map_err(|e|format!("{e:#}"));
+                let result=source.render_with_noise(request.field,request.extreme,request.settings,request.noise).map_err(|e|format!("{e:#}"));
                 let _=tx.send((request,result));ctx.request_repaint();
             });
         }
@@ -78,7 +78,7 @@ impl Editor {
             });
             if is_pal{
                 ui.checkbox(&mut self.request.extreme,"Preview PAL Extreme (factory)")
-                    .on_hover_text("Preview only. Select PAL Extreme in the main window for full processing.");
+                    .on_hover_text("Preview the factory Extreme algorithm; Apply settings also selects it for processing.");
             }
             ui.horizontal(|ui|{
                 if ui.button("Previous").clicked(){self.request.field=self.request.field.saturating_sub(1);}
@@ -232,10 +232,40 @@ impl Editor {
                     }}
                 });
                 self.request.settings=Some(self.settings);
-                if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){action=Action::Apply(self.settings);}
+
             }else{
                 self.request.settings=None;
-                ui.label("Factory preview only. Advanced controls for this algorithm are not yet available.");
+                ui.label("Factory crosshatch settings. Luma noise reduction is still adjustable.");
+            }
+            ui.separator();
+            ui.heading("Luma noise reduction");
+            ui.checkbox(&mut self.request.noise.enabled,"Enable noise reduction (after crosshatch)");
+            ui.add_enabled_ui(self.request.noise.enabled,|ui|{
+                ui.add(egui::Slider::new(&mut self.request.noise.temporal_strength,0.0..=1.0).fixed_decimals(2).text("Temporal strength"));
+                ui.add(egui::Slider::new(&mut self.request.noise.spatial_strength,0.0..=1.0).fixed_decimals(2).text("Spatial strength"));
+                ui.add(egui::Slider::new(&mut self.request.noise.motion_protection,0.0..=1.0).fixed_decimals(2).text("Motion protection"));
+                ui.horizontal(|ui|{
+                    ui.label("Temporal window (same-parity fields)");
+                    for radius in 1..=4{ui.selectable_value(&mut self.request.noise.radius,radius,(radius*2+1).to_string());}
+                });
+                ui.checkbox(&mut self.request.noise.auto_noise,"Automatic noise estimation");
+                ui.add_enabled(!self.request.noise.auto_noise,egui::Slider::new(&mut self.request.noise.noise_sigma,50.0..=4000.0).fixed_decimals(0).text("Noise sigma (ADC counts)"));
+            });
+            ui.horizontal(|ui|{
+                if ui.button("Reset DNR").clicked(){self.request.noise=NoiseSettings::default();}
+                if ui.button("Load DNR JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                    match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|NoiseSettings::from_json(&s)){
+                        Ok(p)=>self.request.noise=p,Err(e)=>self.status=format!("Noise profile: {e:#}"),
+                    }
+                }}
+                if ui.button("Save DNR JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("noise-profile.json").save_file(){
+                    match serde_json::to_string_pretty(&self.request.noise).map_err(anyhow::Error::from).and_then(|s|std::fs::write(path,s).map_err(anyhow::Error::from)){
+                        Ok(())=>self.status="Noise profile saved".into(),Err(e)=>self.status=format!("Noise profile: {e:#}"),
+                    }
+                }}
+            });
+            if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){
+                action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise);
             }
         });
         if !open{return Action::Close}

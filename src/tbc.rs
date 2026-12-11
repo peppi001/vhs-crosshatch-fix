@@ -1,5 +1,5 @@
 //! TBC input/output adapter. The filter library does not depend on file paths.
-use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings};
+use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings,NoiseSettings};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 pub use crate::preview_color::ColorPreview;
@@ -14,7 +14,7 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>}
+pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>,pub noise:NoiseSettings}
 #[derive(Clone,Debug)]
 pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool,pal_custom:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
@@ -50,7 +50,7 @@ pub fn production_job_with_profile(input:PathBuf,output:Option<PathBuf>,pal_extr
 pub fn production_job_with_settings(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Job>{
     let (geometry,_)=inspect(&input)?;
     Corrector::with_settings(geometry,pal_extreme,pal_settings)?;
-    Ok(Job{input,output,pal_extreme,pal_settings})
+    Ok(Job{input,output,pal_extreme,pal_settings,noise:NoiseSettings::default()})
 }
 /// Random-access preview using the exact production corrector and neighbor selection.
 pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>,levels:Levels}
@@ -66,25 +66,42 @@ impl PreviewSource {
     pub fn geometry(&self)->&Geometry{&self.geometry}
     pub fn field_count(&self)->usize{self.fields.len()}
     pub fn render(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Preview>{
+        self.render_with_noise(index,pal_extreme,pal_settings,NoiseSettings::default())
+    }
+    pub fn render_with_noise(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings)->Result<Preview>{
         ensure!(index<self.fields.len(),"Field index out of range");
+        noise.validate()?;
         let engine=Corrector::with_settings(self.geometry.clone(),pal_extreme,pal_settings)?;
-        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings};
+        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings,noise};
         let stop=AtomicBool::new(false);
         let read=|i|{
             let mut reader=BatchReader::new(&job,&self.chroma,self.geometry.samples(),i)?;
             reader.read(1,&stop)?.fields.pop().context("Missing preview field")
         };
         let (y,c)=read(index)?;
-        let p=engine.prepare(&y,&c,&self.fields[index])?;
-        let mut neighbors=Vec::new();
-        if pal_extreme {
-            for i in pal_neighbors(&self.fields,index){
-                let (ny,nc)=read(i)?;
-                neighbors.push((engine.prepare(&ny,&nc,&self.fields[i])?,index.abs_diff(i)));
+        let crosshatch=|k:usize,y:&[u16],c:&[u16]|->Result<Vec<u16>>{
+            let p=engine.prepare(y,c,&self.fields[k])?;
+            let mut neighbors=Vec::new();
+            if pal_extreme{
+                for i in pal_neighbors(&self.fields,k){
+                    let (ny,nc)=read(i)?;
+                    neighbors.push((engine.prepare(&ny,&nc,&self.fields[i])?,k.abs_diff(i)));
+                }
             }
+            let refs:Vec<_>=neighbors.iter().map(|(p,d)|(p,*d)).collect();
+            Ok(engine.finish(&p,&refs))
+        };
+        let mut corrected=crosshatch(index,&y,&c)?;
+        if noise.active(){
+            let indices=crate::denoise::neighbors(&self.fields,index,noise);
+            let mut owned=Vec::new();
+            for &k in &indices{
+                let (ny,nc)=read(k)?;
+                owned.push(crosshatch(k,&ny,&nc)?);
+            }
+            let refs:Vec<_>=indices.iter().zip(&owned).map(|(&k,v)|(v.as_slice(),&self.fields[k])).collect();
+            corrected=crate::denoise::correct(&corrected,&self.fields[index],&refs,&self.geometry,noise);
         }
-        let refs:Vec<_>=neighbors.iter().map(|(p,d)|(p,*d)).collect();
-        let corrected=engine.finish(&p,&refs);
         let g=&self.geometry;
         let (top,bottom)=g.bounds();
         let crop=|samples:&[u16]|->Vec<u16>{(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect()};
@@ -331,12 +348,42 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
         result
     })
 }
-fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+fn crosshatch_process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let parallel=effective_parallel_fields(engine.geometry().system);
     match engine.geometry().system{
         System::PAL if engine.pal_extreme()=>pal_range(engine,job,chroma,fields,parallel,stop,timing,consume),
         System::PAL|System::NTSC=>independent_phase(engine,job,chroma,fields,0,fields.len(),parallel,stop,timing,consume)
     }
+}
+// Stream a bounded window of already crosshatch-corrected fields. No
+// temporary intermediate TBC and no recursively denoised references.
+fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    if !job.noise.active(){return crosshatch_process(engine,job,chroma,fields,stop,timing,consume)}
+    let reach=job.noise.reach();
+    let mut cache=BTreeMap::<usize,Vec<u16>>::new();
+    let mut next=0usize;
+    let emit=|i:usize,cache:&mut BTreeMap<usize,Vec<u16>>,consume:&mut dyn FnMut(usize,Vec<u16>)->Result<()>|->Result<()>{
+        cancelled(stop)?;
+        let indices=crate::denoise::neighbors(fields,i,job.noise);
+        let refs:Vec<_>=indices.iter().map(|&k|(cache[&k].as_slice(),&fields[k])).collect();
+        let out=crate::denoise::correct(&cache[&i],&fields[i],&refs,engine.geometry(),job.noise);
+        consume(i,out)?;
+        cache.retain(|&k,_|k>=(i+1).saturating_sub(reach));
+        Ok(())
+    };
+    crosshatch_process(engine,job,chroma,fields,stop,timing,|i,v|{
+        cache.insert(i,v);
+        while next+reach<=i&&next<fields.len(){
+            emit(next,&mut cache,&mut consume)?;
+            next+=1;
+        }
+        Ok(())
+    })?;
+    while next<fields.len(){
+        emit(next,&mut cache,&mut consume)?;
+        next+=1;
+    }
+    Ok(())
 }
 // The writer owns its buffer and receives fields in chronological order.
 // No additional DSP pool is created. The channel bounds memory usage.
@@ -363,6 +410,7 @@ fn write_luma_queue<W:Write>(writer:W,rx:mpsc::Receiver<Vec<u16>>,stop:&AtomicBo
 }
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
     cancelled(stop)?;
+    job.noise.validate()?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");
     let chroma=companion(&job.input);
     let meta=append(&job.input,".json");
@@ -474,7 +522,7 @@ mod queued_writer_tests{
 #[cfg(test)]
 mod streaming_tests{
     use super::*;
-    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>){
+    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings){
         let dir=tempfile::tempdir().unwrap();
         let input=dir.path().join("input.tbc");
         let chroma=companion(&input);
@@ -508,7 +556,8 @@ mod streaming_tests{
         let mut reference=None;
         for workers in [1,3]{
             let out=dir.path().join(format!("out-{workers}.tbc"));
-            let job=production_job_with_settings(input.clone(),Some(out.clone()),pal_extreme,pal_settings).unwrap();
+            let mut job=production_job_with_settings(input.clone(),Some(out.clone()),pal_extreme,pal_settings).unwrap();
+            job.noise=noise;
             let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
             let mut seen=0usize;
             let result=pool.install(||run(&job,&stop,|p|{
@@ -522,7 +571,7 @@ mod streaming_tests{
             assert_eq!(actual.len(),y_bytes.len());
             let preview=PreviewSource::open(input.clone()).unwrap();
             // Field 2 has valid same-parity temporal neighbors; field 3 is a duplicate.
-            let p=preview.render(2,pal_extreme,pal_settings).unwrap();
+            let p=preview.render_with_noise(2,pal_extreme,pal_settings,noise).unwrap();
             let (top,bottom)=g.bounds();
             let mut expected=Vec::new();
             for r in top..bottom{for x in g.x0..g.x1{let i=(2*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
@@ -541,11 +590,15 @@ mod streaming_tests{
         assert!(!append(&cancelled_output,".json").exists());
     }
     #[test]
-    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None);}
+    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None,NoiseSettings::default());}
     #[test]
-    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None);}
+    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None,NoiseSettings::default());}
     #[test]
-    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p));}
+    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p),NoiseSettings::default());}
     #[test]
-    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None);}
+    fn pal_dnr_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()});}
+    #[test]
+    fn ntsc_dnr_preview_matches_streaming(){exercise(System::NTSC,false,None,NoiseSettings{enabled:true,..Default::default()});}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None,NoiseSettings::default());}
 }

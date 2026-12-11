@@ -66,6 +66,7 @@ pub fn run(job: &Job) -> Result<()> {
         update: None,
     })?;
     if let Some(p)=job.pal_settings{send(&mut out,&Event{line:Some(format!("Custom PAL settings: {}",serde_json::to_string(&p)?)),update:None})?;}
+    if job.noise.active(){send(&mut out,&Event{line:Some(format!("Luma DNR: {}",serde_json::to_string(&job.noise)?)),update:None})?;}
     let mut reporter = Reporter::new();
     let mut throttle = GuiThrottle::new();
     let mut pipe_error = None;
@@ -97,6 +98,7 @@ pub fn supervise(job: &Job, stop: &AtomicBool, mut receive: impl FnMut(Event) + 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if job.pal_extreme {cmd.arg("--pal-extreme");}
     if let Some(p)=job.pal_settings{cmd.arg("--profile-json").arg(serde_json::to_string(&p)?);}
+    if job.noise.active(){cmd.arg("--noise-json").arg(serde_json::to_string(&job.noise)?);}
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
