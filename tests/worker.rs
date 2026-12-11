@@ -29,14 +29,18 @@ fn command(input:&Path,output:&Path)->Command {
 }
 #[test]
 fn isolated_worker_matches_cli_and_reports_completion() {
-    for system in ["PAL","NTSC"] {
+    for (system,extreme) in [("PAL",false),("PAL",true),("NTSC",false)] {
         let dir=tempfile::tempdir().unwrap();
         let input=fixture(dir.path(),system,5);
         let cli=dir.path().join("cli.tbc");
         let gui=dir.path().join("gui.tbc");
-        let a=command(&input,&cli).output().unwrap();
+        let mut a=command(&input,&cli);
+        if extreme{a.arg("--pal-extreme");}
+        let a=a.output().unwrap();
         assert!(a.status.success(),"{}",String::from_utf8_lossy(&a.stderr));
-        let mut b=command(&input,&gui).env("VHS_CROSSHATCH_GUI_WORKER","1")
+        let mut worker=command(&input,&gui);
+        if extreme{worker.arg("--pal-extreme");}
+        let mut b=worker.env("VHS_CROSSHATCH_GUI_WORKER","1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let control=b.stdin.take().unwrap();
         let b=b.wait_with_output().unwrap();
@@ -44,6 +48,8 @@ fn isolated_worker_matches_cli_and_reports_completion() {
         assert!(b.status.success(),"{}",String::from_utf8_lossy(&b.stderr));
         let events:Vec<Value>=String::from_utf8(b.stdout).unwrap().lines()
             .map(|line|serde_json::from_str(line).unwrap()).collect();
+        let profile=if extreme{"PAL Extreme"}else if system=="PAL"{"PAL Detail"}else{"NTSC"};
+        assert!(events.iter().any(|e|e["update"]["Started"]["system"]==profile));
         assert!(events.iter().any(|e|e["update"]=="Completed"));
         assert!(events.iter().any(|e|e["update"].get("LumaProfile").is_some()));
         for suffix in [".tbc","_chroma.tbc",".tbc.json"] {

@@ -42,14 +42,17 @@ struct Cli{
     input:Option<PathBuf>,
     /// Optional output luma TBC path.
     #[arg(short,long)] output:Option<PathBuf>,
+    /// Use the stronger spatial and temporal PAL correction instead of the detail-preserving default.
+    #[arg(long)] pal_extreme:bool,
 }
 fn run()->Result<()> {
     let a=Cli::parse();
     let Some(input)=a.input else {
+        if a.pal_extreme {bail!("Specify a PAL TBC input with --pal-extreme, or select PAL Extreme in the GUI.");}
         #[cfg(feature="gui")] {return launch_gui();}
         #[cfg(not(feature="gui"))] {bail!("Specify a TBC input or use --help.");}
     };
-    let job=tbc::production_job(input,a.output)?;
+    let job=tbc::production_job_with_profile(input,a.output,a.pal_extreme)?;
     if worker::requested(){return worker::run(&job);}
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;

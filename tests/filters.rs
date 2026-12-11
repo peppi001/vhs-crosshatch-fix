@@ -110,12 +110,12 @@ fn rejects_invalid_geometry_and_field_lengths(){
 }
 
 #[test]
-fn pal_active_correction_preserves_protected_regions(){
+fn pal_extreme_active_correction_preserves_protected_regions(){
     let g=geometry(System::PAL);
     let y:Vec<u16>=(0..g.samples()).map(|i|(28000+(i*71%5000)) as u16).collect();
     let c:Vec<u16>=(0..g.samples()).map(|i|[43767,32767,21767,32767][i%4]).collect();
     let m=FieldMeta{dropouts:Dropouts{field_line:vec![120]},..Default::default()};
-    let engine=Corrector::new(g.clone()).unwrap();
+    let engine=Corrector::with_pal_extreme(g.clone(),true).unwrap();
     let p=engine.prepare(&y,&c,&m).unwrap();
     let a=engine.finish(&p,&[(&p,2)]);
     let b=engine.finish(&p,&[(&p,2)]);
@@ -125,4 +125,28 @@ fn pal_active_correction_preserves_protected_regions(){
         if r<23||r>=310||x<=g.x0||x>=g.x1||(118..122).contains(&r){assert_eq!(y[i],a[i]);}
     }
     assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
+}
+
+#[test]
+fn pal_detail_matches_python_reference(){
+    let g=geometry(System::PAL);
+    let y:Vec<u16>=(0..g.samples()).map(|i|(28000+(i*71)%5000+(i/g.width%4)*120) as u16).collect();
+    let c:Vec<u16>=(0..g.samples()).map(|i|{
+        let x=i%g.width;let r=i/g.width;
+        (32767+[1i32,0,-1,0][x%4]*(200+(x*19+r*17)%12000) as i32) as u16
+    }).collect();
+    let m=FieldMeta{dropouts:Dropouts{field_line:vec![120]},..Default::default()};
+    let engine=Corrector::new(g.clone()).unwrap();
+    let p=engine.prepare(&y,&c,&m).unwrap();
+    let out=engine.finish(&p,&[]);
+    assert_eq!(out,engine.finish(&p,&[(&p,2)]));
+    // FNV-1a of the complete little-endian output generated independently
+    // using the approved NumPy/SciPy reference (ties-to-even quantization).
+    let hash=out.iter().flat_map(|v|v.to_le_bytes()).fold(0xcbf29ce484222325u64,|h,b|(h^b as u64).wrapping_mul(0x100000001b3));
+    assert_eq!(hash,0xe5f6aa631ab6b053);
+    for i in 0..g.samples(){
+        let r=i/g.width;let x=i%g.width;
+        if r<=24||r>=309||x<=g.x0||x>=g.x1-1||(118..122).contains(&r){assert_eq!(out[i],y[i]);}
+    }
+    assert!(Corrector::with_pal_extreme(geometry(System::NTSC),true).is_err());
 }

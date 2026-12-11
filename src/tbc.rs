@@ -12,9 +12,9 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>}
+pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool}
 #[derive(Clone,Debug)]
-pub enum Progress {Started{geometry:Geometry,fields:usize},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
+pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
 fn sibling(p:&Path,s:&str)->PathBuf{
     let mut name=p.file_stem().unwrap_or_default().to_os_string();name.push(s);p.with_file_name(name)
@@ -34,8 +34,12 @@ fn load(path:&Path)->Result<(Geometry,Vec<FieldMeta>)>{
 pub fn inspect(input:&Path)->Result<(Geometry,usize)>{let (g,m)=load(&append(input,".json"))?;Ok((g,m.len()))}
 
 pub fn production_job(input:PathBuf,output:Option<PathBuf>)->Result<Job>{
-    inspect(&input)?;
-    Ok(Job{input,output})
+    production_job_with_profile(input,output,false)
+}
+pub fn production_job_with_profile(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool)->Result<Job>{
+    let (geometry,_)=inspect(&input)?;
+    ensure!(!pal_extreme||geometry.system==System::PAL,"--pal-extreme requires PAL input");
+    Ok(Job{input,output,pal_extreme})
 }
 fn cancelled(stop:&AtomicBool)->Result<()>{ensure!(!stop.load(Ordering::Relaxed),"Cancelled");Ok(())}
 fn output_exists(p:&Path)->bool{fs::symlink_metadata(p).is_ok()}
@@ -116,7 +120,7 @@ fn filter_batch(engine:&Corrector,meta:&[FieldMeta],batch:RawBatch,stop:&AtomicB
     }
     Ok(())
 }
-fn ntsc_phase(engine:&Corrector,job:&Job,chroma:&Path,meta:&[FieldMeta],start:usize,end:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+fn independent_phase(engine:&Corrector,job:&Job,chroma:&Path,meta:&[FieldMeta],start:usize,end:usize,parallel:usize,stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     if start==end{return Ok(())}
     let mut reader=BatchReader::new(job,chroma,engine.geometry().samples(),start)?;
     std::thread::scope(|scope|->Result<()>{
@@ -277,8 +281,8 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
 fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let parallel=effective_parallel_fields(engine.geometry().system);
     match engine.geometry().system{
-        System::PAL=>pal_range(engine,job,chroma,fields,parallel,stop,timing,consume),
-        System::NTSC=>ntsc_phase(engine,job,chroma,fields,0,fields.len(),parallel,stop,timing,consume)
+        System::PAL if engine.pal_extreme()=>pal_range(engine,job,chroma,fields,parallel,stop,timing,consume),
+        System::PAL|System::NTSC=>independent_phase(engine,job,chroma,fields,0,fields.len(),parallel,stop,timing,consume)
     }
 }
 // The writer owns its buffer and receives fields in chronological order.
@@ -318,13 +322,13 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let n=geometry.samples();let total=fields.len();
     let expected=(n as u64).checked_mul(total as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
-    let engine=Corrector::new(geometry.clone())?;
+    let engine=Corrector::with_pal_extreme(geometry.clone(),job.pal_extreme)?;
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut y_stage=tempfile::NamedTempFile::new_in(parent)?;
     let c_stage=tempfile::NamedTempFile::new_in(parent)?;
     let mut j_stage=tempfile::NamedTempFile::new_in(parent)?;
-    progress(Progress::Started{geometry:geometry.clone(),fields:total});
+    progress(Progress::Started{geometry:geometry.clone(),fields:total,pal_extreme:job.pal_extreme});
     let started=Instant::now();
     let mut timing=IoTiming::default();
     let write_seconds;
@@ -417,7 +421,7 @@ mod queued_writer_tests{
 #[cfg(test)]
 mod streaming_tests{
     use super::*;
-    fn exercise(system:System){
+    fn exercise(system:System,pal_extreme:bool){
         let dir=tempfile::tempdir().unwrap();
         let input=dir.path().join("input.tbc");
         let chroma=companion(&input);
@@ -451,7 +455,7 @@ mod streaming_tests{
         let mut reference=None;
         for workers in [1,3]{
             let out=dir.path().join(format!("out-{workers}.tbc"));
-            let job=production_job(input.clone(),Some(out.clone())).unwrap();
+            let job=production_job_with_profile(input.clone(),Some(out.clone()),pal_extreme).unwrap();
             let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
             let mut seen=0usize;
             let result=pool.install(||run(&job,&stop,|p|{
@@ -477,7 +481,9 @@ mod streaming_tests{
         assert!(!append(&cancelled_output,".json").exists());
     }
     #[test]
-    fn pal_streaming_order_and_companions(){exercise(System::PAL);}
+    fn pal_streaming_order_and_companions(){exercise(System::PAL,false);}
     #[test]
-    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC);}
+    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true);}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false);}
 }

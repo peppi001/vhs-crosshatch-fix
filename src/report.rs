@@ -7,7 +7,7 @@ pub fn luma_summary(fields: usize, seconds: f64) -> String {
         fields as f64 / seconds.max(0.001), fields, seconds)
 }
 
-fn profile(system: Option<System>, seconds: f64, write_seconds: f64,
+fn profile(system: Option<System>, pal_extreme:bool, seconds: f64, write_seconds: f64,
     queue_wait_seconds: f64, drain_seconds: f64, timing: &IoTiming) -> String {
     let mut log = format!(
         "Luma processing: {:.3} s | Encode + buffered write/flush: {:.3} s | Read + unpack (batched): {:.3} s | Input wait: {:.3} s\n",
@@ -18,7 +18,8 @@ fn profile(system: Option<System>, seconds: f64, write_seconds: f64,
     let _ = writeln!(log, "{}", luma_summary(timing.fields, seconds));
     if timing.fields > 0 {
         let (label, names, values): (&str, &[&str], &[f64]) = match system {
-            Some(System::PAL) => ("PAL", &["Notch", "Shared analysis", "Unified spatial",
+            Some(System::PAL) if !pal_extreme => ("PAL Detail", &["Chroma analysis", "Targeted notch", "Final correction"], &timing.stage_seconds),
+            Some(System::PAL) => ("PAL Extreme", &["Notch", "Shared analysis", "Unified spatial",
                 "Temporal preparation", "Temporal finish"], &timing.pal_stage_seconds),
             Some(System::NTSC) => ("NTSC", &["Chroma analysis", "Interference analysis",
                 "Final correction"], &timing.stage_seconds),
@@ -37,13 +38,14 @@ fn profile(system: Option<System>, seconds: f64, write_seconds: f64,
 
 pub struct Reporter {
     system: Option<System>,
+    pal_extreme:bool,
     last: Instant,
     last_done: usize,
 }
 
 impl Reporter {
     pub fn new() -> Self {
-        Self { system: None, last: Instant::now(), last_done: 0 }
+        Self { system: None, pal_extreme:false, last: Instant::now(), last_done: 0 }
     }
 
     /// Keep diagnostic output at the same five-second cadence in both front ends.
@@ -55,12 +57,14 @@ impl Reporter {
         let elapsed = now.saturating_duration_since(self.last);
         let due = elapsed >= Duration::from_secs(5);
         match p {
-            Progress::Started { geometry, fields } => {
+            Progress::Started { geometry, fields, pal_extreme } => {
+                self.pal_extreme=*pal_extreme;
                 self.system = Some(geometry.system);
                 self.last = now;
                 self.last_done = 0;
-                Some(format!("Profile: {:?} | {}x{} | {} fields | Backend: CPU (Rust)",
-                    geometry.system, geometry.width, geometry.height, fields))
+                let label=match geometry.system {System::PAL if *pal_extreme=>"PAL Extreme",System::PAL=>"PAL Detail",System::NTSC=>"NTSC"};
+                Some(format!("Profile: {} | {}x{} | {} fields | Backend: CPU (Rust)",
+                    label, geometry.width, geometry.height, fields))
             }
             Progress::Fields { done, total, fields_per_second } if *done == 1 || done == total || due => {
                 let rate = done.saturating_sub(self.last_done) as f64 / elapsed.as_secs_f64().max(0.001);
@@ -71,7 +75,7 @@ impl Reporter {
                     total.saturating_sub(*done) as f64 / fields_per_second.max(0.001)))
             }
             Progress::LumaProfile { seconds, write_seconds, queue_wait_seconds, drain_seconds, timing } =>
-                Some(profile(self.system, *seconds, *write_seconds, *queue_wait_seconds, *drain_seconds, timing)),
+                Some(profile(self.system, self.pal_extreme, *seconds, *write_seconds, *queue_wait_seconds, *drain_seconds, timing)),
             Progress::Chroma { done, total } if *done == 0 || done == total || due => {
                 self.last = now;
                 Some(format!("Copy chroma: {done}/{total} ({:.2}%)",
@@ -149,7 +153,7 @@ mod tests {
         let t = IoTiming { fields: 100, read_seconds: 4.0, wait_seconds: 0.2,
             pal_stage_seconds: [1.0; 5], stage_seconds: [1.0; 3], ..Default::default() };
         for system in [System::PAL, System::NTSC] {
-            let log = profile(Some(system), 2.0, 0.5, 0.01, 0.02, &t);
+            let log = profile(Some(system), true, 2.0, 0.5, 0.01, 0.02, &t);
             assert!(log.contains("Luma average: 50.00 fields/s"));
             assert!(log.contains("Input wait: 0.200 s"));
             assert!(log.contains("Output queue send wait: 0.010 s"));

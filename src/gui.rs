@@ -1,27 +1,29 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
-use vhs_crosshatch_fix::tbc;
+use vhs_crosshatch_fix::{tbc,System};
 use crate::{report,worker::{self,Update}};
 enum Event{Progress(worker::Event),Finished(Result<PathBuf,String>)}
 struct App {
-    input:String,output:String,profile:String,
+    input:String,output:String,profile:String,pal_input:bool,pal_extreme:bool,
     status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
         self.input=p.to_string_lossy().into_owned();self.output=tbc::default_output(&p).to_string_lossy().into_owned();
-        self.profile=match tbc::inspect(&p){Ok((g,n))=>format!("{:?} | {} × {} | {} fields",g.system,g.width,g.height,n),Err(e)=>format!("Metadata: {e:#}")};
+        self.pal_input=false;
+        self.profile=match tbc::inspect(&p){Ok((g,n))=>{self.pal_input=g.system==System::PAL;format!("{:?} | {} × {} | {} fields",g.system,g.width,g.height,n)},Err(e)=>format!("Metadata: {e:#}")};
+        if !self.pal_input{self.pal_extreme=false;}
     }
     fn start(&mut self){
         if self.input.trim().is_empty(){self.status="Select an input file.".into();return}
         self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();
         let output=if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))};
-        let job=match tbc::production_job(PathBuf::from(self.input.trim()),output){
+        let job=match tbc::production_job_with_profile(PathBuf::from(self.input.trim()),output,self.pal_extreme){
             Ok(job)=>job,Err(e)=>{self.status=format!("{e:#}");return;}
         };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
@@ -81,6 +83,8 @@ impl eframe::App for App{
                     if ui.button("Browse…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).pick_file(){self.select(p);}}
                 });
                 ui.label(&self.profile);
+                ui.add_enabled(self.pal_input,egui::Checkbox::new(&mut self.pal_extreme,"PAL Extreme (stronger correction)"))
+                    .on_hover_text("Use the original strong PAL correction. Unchecked: detail-preserving PAL default. NTSC is unchanged.");
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });

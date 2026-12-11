@@ -46,14 +46,19 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
     if r<top||r>=bottom||x<g.x0||x>=g.x1||!valid_row(m,r){0.0}
     else {((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)}
 }
-pub struct Corrector {geometry:Geometry}
-pub enum Prepared {Ntsc(Vec<u16>),Pal(pal::Prepared)}
+pub struct Corrector {geometry:Geometry,pal_extreme:bool}
+pub enum Prepared {Ntsc(Vec<u16>),PalDetail(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
     pub fn new(geometry:Geometry)->anyhow::Result<Self>{
+        Self::with_pal_extreme(geometry,false)
+    }
+    pub fn with_pal_extreme(geometry:Geometry,pal_extreme:bool)->anyhow::Result<Self>{
         geometry.validate()?;
-        Ok(Self{geometry})
+        anyhow::ensure!(!pal_extreme||geometry.system==System::PAL,"--pal-extreme requires PAL input");
+        Ok(Self{geometry,pal_extreme})
     }
     pub fn geometry(&self)->&Geometry{&self.geometry}
+    pub fn pal_extreme(&self)->bool{self.pal_extreme}
     /// Prepare a field once. PAL temporal context may reuse this result.
     pub fn prepare(&self,y:&[u16],c:&[u16],meta:&FieldMeta)->anyhow::Result<Prepared>{
         Ok(self.prepare_timed(y,c,meta)?.0)
@@ -65,6 +70,10 @@ impl Corrector {
                 let (out,times)=ntsc::correct(y,c,meta,&self.geometry);
                 (Prepared::Ntsc(out),times)
             },
+            System::PAL if !self.pal_extreme=>{
+                let (out,times)=pal::correct_detail(y,c,meta,&self.geometry);
+                (Prepared::PalDetail(out),times)
+            },
             System::PAL=>(Prepared::Pal(pal::prepare(y,c,meta,&self.geometry)),[0.0;3])
         }))
     }
@@ -72,7 +81,7 @@ impl Corrector {
     /// Caller supplies them in chronological order.
     pub fn finish(&self,field:&Prepared,neighbors:&[(&Prepared,usize)])->Vec<u16>{
         match field {
-            Prepared::Ntsc(y)=>y.clone(),
+            Prepared::Ntsc(y)|Prepared::PalDetail(y)=>y.clone(),
             Prepared::Pal(p)=>{
                 let neighbors:Vec<_>=neighbors.iter().filter_map(|(p,d)|match p{Prepared::Pal(v) if *d==2||*d==4=>Some((v,*d)),_=>None}).collect();
                 pal::finish(p,&neighbors,&self.geometry)

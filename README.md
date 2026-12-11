@@ -18,7 +18,15 @@ On Linux:
 ./vhs-crosshatch-fix recording.tbc
 ```
 
-The program automatically detects PAL or NTSC from the input JSON metadata and applies the corresponding correction. No algorithm configuration is required.
+The program automatically detects PAL or NTSC from the input JSON metadata. PAL defaults to detail-preserving correction. For severe interference, enable the optional PAL Extreme profile with `--pal-extreme` or the **PAL Extreme** checkbox in the GUI. This option is only available for PAL; NTSC correction is unchanged.
+
+```powershell
+.\vhs-crosshatch-fix.exe "recording.tbc" --pal-extreme
+```
+
+```sh
+./vhs-crosshatch-fix recording.tbc --pal-extreme
+```
 
 The input consists of three files:
 
@@ -40,7 +48,8 @@ To specify a different output filename, use `--output` or the GUI output file se
 
 ## Processing
 
-- **PAL:** Spatial and temporal crosshatch correction with motion-aware weighting.
+- **PAL (default):** Detail-preserving, narrow two-dimensional notch at the fundamental interference frequency, with chroma-dependent weighting.
+- **PAL Extreme:** Stronger spatial and temporal correction with motion-aware weighting. Use only when needed; it can reduce fine picture detail.
 - **NTSC:** Phase-selective crosshatch correction in a single pass.
 
 Both formats use automatic CPU scheduling and bounded asynchronous input and output. No GPU runtime or Python installation is required.

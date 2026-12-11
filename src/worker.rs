@@ -28,7 +28,11 @@ pub struct Event {
 
 fn event(p: Progress, line: Option<String>) -> Event {
     let update = match p {
-        Progress::Started { geometry, fields } => Update::Started { system: format!("{:?}", geometry.system), fields },
+        Progress::Started { geometry, fields, pal_extreme } => Update::Started { system: match geometry.system {
+            vhs_crosshatch_fix::System::PAL if pal_extreme => "PAL Extreme".into(),
+            vhs_crosshatch_fix::System::PAL => "PAL Detail".into(),
+            vhs_crosshatch_fix::System::NTSC => "NTSC".into(),
+        }, fields },
         Progress::Fields { done, total, fields_per_second } => Update::Fields { done, total, fields_per_second },
         Progress::LumaProfile { seconds, timing, .. } => Update::LumaProfile { fields: timing.fields, seconds },
         Progress::Chroma { done, total } => Update::Chroma { done, total },
@@ -89,6 +93,7 @@ pub fn supervise(job: &Job, stop: &AtomicBool, mut receive: impl FnMut(Event) + 
     cmd.arg(&job.input).arg("--output").arg(&output)
         .env(WORKER_ENV, "1")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if job.pal_extreme {cmd.arg("--pal-extreme");}
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
