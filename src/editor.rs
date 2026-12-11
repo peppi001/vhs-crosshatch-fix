@@ -6,19 +6,21 @@ use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,DeringingSetti
 struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings,chroma:ChromaSettings,deringing:DeringingSettings}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum View {Original,Corrected,Split,Difference,SideBySide}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum SettingsTab {Crosshatch,Noise,Deringing,Chroma}
 pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings,ChromaSettings,DeringingSettings)}
 pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
     shown:Option<Request>,preview:Option<Preview>,textures:Option<[egui::TextureHandle;3]>,color_textures:Option<[egui::TextureHandle;2]>,
-    view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,status:String,
+    view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,tab:SettingsTab,status:String,
 }
 impl Editor {
     pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,chroma:ChromaSettings,deringing:DeringingSettings)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
         let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise,chroma,deringing};
-        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,status:String::new()})
+        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,tab:SettingsTab::Crosshatch,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
     fn update_textures(&mut self,ctx:&egui::Context,p:Preview){
@@ -69,7 +71,14 @@ impl Editor {
     }
     pub fn show(&mut self,ctx:&egui::Context)->Action{
         let mut open=true;let mut action=Action::Keep;
-        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1200.0,880.0]).vscroll(true).show(ctx,|ui|{
+        let screen_height=(ctx.screen_rect().height()-60.0).max(320.0);
+        // No outer scrolling: the image, navigation and Apply button stay
+        // visible. The tab content has its own vertical scroll area.
+        egui::Window::new("Advanced Filter Editor").open(&mut open)
+            .default_size([1200.0,880.0_f32.min(screen_height)])
+            .max_height(screen_height).vscroll(false).show(ctx,|ui|{
+            let window_height=ui.available_height().min(screen_height).max(240.0);
+            ui.set_min_height(window_height);
             let is_pal=self.source.geometry().system==System::PAL;
             ui.label("Real TBC preview • single field • nearest-neighbor pixels");
             ui.horizontal(|ui|{
@@ -129,7 +138,7 @@ impl Editor {
             // Keep the entire zoomed image in the scrollable content.
             // Use solid, permanently visible bars so no pixels are hidden
             // under a floating scrollbar. Reserve their space on both axes.
-            let viewport_height=self.preview_height;
+            let viewport_height=self.preview_height.min((ui.available_height().min(screen_height)-180.0).max(100.0));
             let viewport_width=ui.available_width().max(40.0);
             ui.scope(|ui|{
                 ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
@@ -173,6 +182,18 @@ impl Editor {
                     });
             });
             ui.separator();
+            ui.horizontal(|ui|{
+                ui.selectable_value(&mut self.tab,SettingsTab::Crosshatch,"Crosshatch");
+                ui.selectable_value(&mut self.tab,SettingsTab::Noise,"Noise reduction");
+                ui.selectable_value(&mut self.tab,SettingsTab::Deringing,"Deringing");
+                ui.selectable_value(&mut self.tab,SettingsTab::Chroma,"Chroma");
+            });
+            let settings_height=(ui.available_height().min(screen_height)-36.0).max(64.0);
+            egui::ScrollArea::vertical().id_salt(("settings_panel",self.tab as u8))
+                .auto_shrink([false,false]).min_scrolled_height(settings_height).max_height(settings_height)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui,|ui|{
+            if self.tab==SettingsTab::Crosshatch{
             if self.editable(){
                 ui.heading("PAL harmonic filters");
                 ui.label("Enable each notch independently. Factory Detail uses H2 only.");
@@ -231,13 +252,10 @@ impl Editor {
                         }
                     }}
                 });
-                self.request.settings=Some(self.settings);
-
             }else{
-                self.request.settings=None;
                 ui.label("Factory crosshatch settings. Luma noise reduction is still adjustable.");
             }
-            ui.separator();
+            }else if self.tab==SettingsTab::Noise{
             ui.heading("Luma noise reduction");
             ui.checkbox(&mut self.request.noise.enabled,"Enable noise reduction (after crosshatch)");
             ui.add_enabled_ui(self.request.noise.enabled,|ui|{
@@ -264,7 +282,7 @@ impl Editor {
                     }
                 }}
             });
-            ui.separator();
+            }else if self.tab==SettingsTab::Deringing{
             ui.heading("Luma deringing");
             ui.checkbox(&mut self.request.deringing.enabled,"Enable luma deringing (after DNR)");
             ui.add_enabled_ui(self.request.deringing.enabled,|ui|{
@@ -274,9 +292,18 @@ impl Editor {
                 ui.add(egui::Slider::new(&mut self.request.deringing.detail_protection,0.0..=1.0).fixed_decimals(2).text("Detail protection"));
                 ui.checkbox(&mut self.request.deringing.auto_amplitude,"Automatic rebound amplitude");
                 ui.add_enabled(!self.request.deringing.auto_amplitude,egui::Slider::new(&mut self.request.deringing.rebound_fraction,0.01..=0.30).fixed_decimals(2).text("Rebound / edge amplitude"));
+                ui.separator();
+                ui.checkbox(&mut self.request.deringing.fine_text,"Fine text / long rebound");
+                ui.add_enabled_ui(self.request.deringing.fine_text,|ui|{
+                    ui.add(egui::Slider::new(&mut self.request.deringing.positive_strength,0.0..=1.0).fixed_decimals(2).text("Positive rebound strength"));
+                    ui.add(egui::Slider::new(&mut self.request.deringing.negative_strength,0.0..=1.0).fixed_decimals(2).text("Negative rebound strength"));
+                    ui.add(egui::Slider::new(&mut self.request.deringing.rebound_delay,8.0..=24.0).step_by(0.25).fixed_decimals(2).text("Rebound delay (PAL samples)"));
+                    ui.add(egui::Slider::new(&mut self.request.deringing.decay_length,16..=48).text("Decay length (PAL samples)"));
+                });
             });
             ui.horizontal(|ui|{
                 if ui.button("Reset deringing").clicked(){self.request.deringing=DeringingSettings::default();}
+                if ui.button("Text shadow preset").clicked(){self.request.deringing=DeringingSettings{enabled:true,fine_text:true,..Default::default()};}
                 if ui.button("Load deringing JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
                     match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|DeringingSettings::from_json(&s)){
                         Ok(p)=>self.request.deringing=p,Err(e)=>self.status=format!("Deringing profile: {e:#}"),
@@ -288,7 +315,7 @@ impl Editor {
                     }
                 }}
             });
-            ui.separator();
+            }else if self.tab==SettingsTab::Chroma{
             ui.heading("Chroma alignment / edge correction");
             ui.checkbox(&mut self.request.chroma.enabled,"Enable chroma adjustment");
             ui.add_enabled_ui(self.request.chroma.enabled,|ui|{
@@ -313,6 +340,12 @@ impl Editor {
                     }
                 }}
             });
+            }
+            });
+            // Keep the request synchronized even when the crosshatch tab
+            // is not displayed (including an Extreme toggle in the header).
+            self.request.settings=if self.editable(){Some(self.settings)}else{None};
+            ui.separator();
             if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){
                 action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise,self.request.chroma,self.request.deringing);
             }
