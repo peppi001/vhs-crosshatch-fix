@@ -1,7 +1,7 @@
 use anyhow::{Result,bail};
 use clap::Parser;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,tbc::{self,Progress}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,DeringingSettings,tbc::{self,Progress}};
 #[cfg(feature="gui")] mod gui;
 #[cfg(feature="gui")] mod editor;
 mod report;
@@ -56,6 +56,11 @@ struct Cli{
     /// Load phase-preserving chroma alignment / edge correction settings.
     #[arg(long,requires="input",conflicts_with="chroma_json")] chroma_profile:Option<PathBuf>,
     #[arg(long,hide=true,requires="input")] chroma_json:Option<String>,
+    /// Enable default edge-local luma deringing.
+    #[arg(long,requires="input",conflicts_with_all=["deringing_profile","deringing_json"])] deringing:bool,
+    /// Load custom luma deringing settings from JSON.
+    #[arg(long,requires="input",conflicts_with="deringing_json")] deringing_profile:Option<PathBuf>,
+    #[arg(long,hide=true,requires="input")] deringing_json:Option<String>,
 }
 fn run()->Result<()> {
     let a=Cli::parse();
@@ -83,6 +88,12 @@ fn run()->Result<()> {
         (None,None)=>ChromaSettings::default(),
         _=>bail!("Invalid chroma profile arguments"),
     };
+    job.deringing=match (a.deringing_profile,a.deringing_json){
+        (Some(path),None)=>DeringingSettings::from_json(&std::fs::read_to_string(path)?)?,
+        (None,Some(json)) if worker::requested()=>DeringingSettings::from_json(&json)?,
+        (None,None)=>DeringingSettings{enabled:a.deringing,..Default::default()},
+        _=>bail!("Invalid deringing profile arguments"),
+    };
     if worker::requested(){return worker::run(&job);}
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
@@ -90,6 +101,7 @@ fn run()->Result<()> {
     if let Some(p)=job.pal_settings{eprintln!("Custom PAL settings: {}",serde_json::to_string(&p)?);}
     if job.noise.active(){eprintln!("Luma DNR: {}",serde_json::to_string(&job.noise)?);}
     if job.chroma_adjust.active(){eprintln!("Chroma adjustment: {}",serde_json::to_string(&job.chroma_adjust)?);}
+    if job.deringing.active(){eprintln!("Luma deringing: {}",serde_json::to_string(&job.deringing)?);}
     let mut reporter=report::Reporter::new();
     tbc::run(&job,&stop,|p|{
         if let Some(line)=reporter.observe(&p){

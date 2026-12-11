@@ -1,5 +1,5 @@
 //! TBC input/output adapter. The filter library does not depend on file paths.
-use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings,NoiseSettings,ChromaSettings};
+use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings,NoiseSettings,ChromaSettings,DeringingSettings};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 pub use crate::preview_color::ColorPreview;
@@ -14,7 +14,7 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>,pub noise:NoiseSettings,pub chroma_adjust:ChromaSettings}
+pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>,pub noise:NoiseSettings,pub chroma_adjust:ChromaSettings,pub deringing:DeringingSettings}
 #[derive(Clone,Debug)]
 pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool,pal_custom:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
@@ -50,7 +50,7 @@ pub fn production_job_with_profile(input:PathBuf,output:Option<PathBuf>,pal_extr
 pub fn production_job_with_settings(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Job>{
     let (geometry,_)=inspect(&input)?;
     Corrector::with_settings(geometry,pal_extreme,pal_settings)?;
-    Ok(Job{input,output,pal_extreme,pal_settings,noise:NoiseSettings::default(),chroma_adjust:ChromaSettings::default()})
+    Ok(Job{input,output,pal_extreme,pal_settings,noise:NoiseSettings::default(),chroma_adjust:ChromaSettings::default(),deringing:DeringingSettings::default()})
 }
 /// Random-access preview using the exact production corrector and neighbor selection.
 pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>,levels:Levels}
@@ -72,11 +72,15 @@ impl PreviewSource {
         self.render_with_adjustments(index,pal_extreme,pal_settings,noise,ChromaSettings::default())
     }
     pub fn render_with_adjustments(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings)->Result<Preview>{
+        self.render_with_deringing(index,pal_extreme,pal_settings,noise,chroma_adjust,DeringingSettings::default())
+    }
+    pub fn render_with_deringing(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings,deringing:DeringingSettings)->Result<Preview>{
+        deringing.validate()?;
         chroma_adjust.validate()?;
         ensure!(index<self.fields.len(),"Field index out of range");
         noise.validate()?;
         let engine=Corrector::with_settings(self.geometry.clone(),pal_extreme,pal_settings)?;
-        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings,noise,chroma_adjust};
+        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings,noise,chroma_adjust,deringing};
         let stop=AtomicBool::new(false);
         let read=|i|{
             let mut reader=BatchReader::new(&job,&self.chroma,self.geometry.samples(),i)?;
@@ -110,6 +114,7 @@ impl PreviewSource {
         let (top,bottom)=g.bounds();
         let crop=|samples:&[u16]|->Vec<u16>{(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect()};
         let original=crop(&y);
+        if deringing.active(){corrected=crate::deringing::correct(&corrected,&self.fields[index],g,deringing);}
         let corrected=crop(&corrected);
         let mut color=crate::preview_color::decode(g,self.levels,&c,&original,&corrected);
         if chroma_adjust.active(){
@@ -369,7 +374,7 @@ fn crosshatch_process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta
 }
 // Stream a bounded window of already crosshatch-corrected fields. No
 // temporary intermediate TBC and no recursively denoised references.
-fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+fn process_with_noise(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     if !job.noise.active(){return crosshatch_process(engine,job,chroma,fields,stop,timing,consume)}
     let reach=job.noise.reach();
     let mut cache=BTreeMap::<usize,Vec<u16>>::new();
@@ -396,6 +401,14 @@ fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&Ato
         next+=1;
     }
     Ok(())
+}
+fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,mut consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
+    if !job.deringing.active(){return process_with_noise(engine,job,chroma,fields,stop,timing,consume)}
+    process_with_noise(engine,job,chroma,fields,stop,timing,|i,v|{
+        cancelled(stop)?;
+        let out=crate::deringing::correct(&v,&fields[i],engine.geometry(),job.deringing);
+        consume(i,out)
+    })
 }
 // The writer owns its buffer and receives fields in chronological order.
 // No additional DSP pool is created. The channel bounds memory usage.
@@ -424,6 +437,7 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     cancelled(stop)?;
     job.noise.validate()?;
     job.chroma_adjust.validate()?;
+    job.deringing.validate()?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");
     let chroma=companion(&job.input);
     let meta=append(&job.input,".json");
@@ -556,7 +570,7 @@ mod queued_writer_tests{
 #[cfg(test)]
 mod streaming_tests{
     use super::*;
-    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings){
+    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings,deringing:DeringingSettings){
         let dir=tempfile::tempdir().unwrap();
         let input=dir.path().join("input.tbc");
         let chroma=companion(&input);
@@ -594,6 +608,7 @@ mod streaming_tests{
             let mut job=production_job_with_settings(input.clone(),Some(out.clone()),pal_extreme,pal_settings).unwrap();
             job.noise=noise;
             job.chroma_adjust=chroma_adjust;
+            job.deringing=deringing;
             let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
             let mut seen=0usize;
             let result=pool.install(||run(&job,&stop,|p|{
@@ -618,7 +633,7 @@ mod streaming_tests{
             assert_eq!(actual.len(),y_bytes.len());
             let preview=PreviewSource::open(input.clone()).unwrap();
             // Field 2 has valid same-parity temporal neighbors; field 3 is a duplicate.
-            let p=preview.render_with_adjustments(2,pal_extreme,pal_settings,noise,chroma_adjust).unwrap();
+            let p=preview.render_with_deringing(2,pal_extreme,pal_settings,noise,chroma_adjust,deringing).unwrap();
             let (top,bottom)=g.bounds();
             let mut expected=Vec::new();
             for r in top..bottom{for x in g.x0..g.x1{let i=(2*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
@@ -637,17 +652,19 @@ mod streaming_tests{
         assert!(!append(&cancelled_output,".json").exists());
     }
     #[test]
-    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings::default());}
+    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings::default(),DeringingSettings::default());}
     #[test]
-    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None,NoiseSettings::default(),ChromaSettings::default());}
+    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None,NoiseSettings::default(),ChromaSettings::default(),DeringingSettings::default());}
     #[test]
-    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p),NoiseSettings::default(),ChromaSettings::default());}
+    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p),NoiseSettings::default(),ChromaSettings::default(),DeringingSettings::default());}
     #[test]
-    fn pal_dnr_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default());}
+    fn pal_dnr_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default(),DeringingSettings::default());}
     #[test]
-    fn ntsc_dnr_preview_matches_streaming(){exercise(System::NTSC,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default());}
+    fn ntsc_dnr_preview_matches_streaming(){exercise(System::NTSC,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default(),DeringingSettings::default());}
     #[test]
-    fn chroma_adjustment_writes_corrected_companion(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings{enabled:true,horizontal_shift:-9.25,edge_strength:0.4,..Default::default()});}
+    fn chroma_adjustment_writes_corrected_companion(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings{enabled:true,horizontal_shift:-9.25,edge_strength:0.4,..Default::default()},DeringingSettings::default());}
     #[test]
-    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None,NoiseSettings::default(),ChromaSettings::default());}
+    fn deringing_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default(),DeringingSettings{enabled:true,..Default::default()});}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None,NoiseSettings::default(),ChromaSettings::default(),DeringingSettings::default());}
 }

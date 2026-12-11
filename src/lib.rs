@@ -4,6 +4,8 @@ mod preview_color;
 mod chroma_adjust;
 pub use chroma_adjust::ChromaSettings;
 mod denoise;
+mod deringing;
+pub use deringing::DeringingSettings;
 pub use denoise::NoiseSettings;
 mod dsp;
 mod ntsc;

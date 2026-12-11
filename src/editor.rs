@@ -1,12 +1,12 @@
 //! Experimental asynchronous luma preview and PAL notch editor.
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,mpsc}};
-use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,DeringingSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
 #[derive(Clone,Copy,PartialEq)]
-struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings,chroma:ChromaSettings}
+struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings,chroma:ChromaSettings,deringing:DeringingSettings}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum View {Original,Corrected,Split,Difference,SideBySide}
-pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings,ChromaSettings)}
+pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings,ChromaSettings,DeringingSettings)}
 pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
@@ -14,10 +14,10 @@ pub struct Editor {
     view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,status:String,
 }
 impl Editor {
-    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,chroma:ChromaSettings)->anyhow::Result<Self>{
+    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,chroma:ChromaSettings,deringing:DeringingSettings)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
-        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise,chroma};
+        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise,chroma,deringing};
         Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
@@ -61,7 +61,7 @@ impl Editor {
             let (tx,rx)=mpsc::channel();
             self.pending=Some(rx);self.status="Calculating preview…".into();
             std::thread::spawn(move||{
-                let result=source.render_with_adjustments(request.field,request.extreme,request.settings,request.noise,request.chroma).map_err(|e|format!("{e:#}"));
+                let result=source.render_with_deringing(request.field,request.extreme,request.settings,request.noise,request.chroma,request.deringing).map_err(|e|format!("{e:#}"));
                 let _=tx.send((request,result));ctx.request_repaint();
             });
         }
@@ -265,6 +265,30 @@ impl Editor {
                 }}
             });
             ui.separator();
+            ui.heading("Luma deringing");
+            ui.checkbox(&mut self.request.deringing.enabled,"Enable luma deringing (after DNR)");
+            ui.add_enabled_ui(self.request.deringing.enabled,|ui|{
+                ui.add(egui::Slider::new(&mut self.request.deringing.strength,0.0..=1.0).fixed_decimals(2).text("Deringing strength"));
+                ui.add(egui::Slider::new(&mut self.request.deringing.radius,12..=40).text("Ringing radius (PAL-equivalent samples)"));
+                ui.add(egui::Slider::new(&mut self.request.deringing.edge_threshold,1000.0..=20000.0).fixed_decimals(0).text("Edge threshold (ADC counts)"));
+                ui.add(egui::Slider::new(&mut self.request.deringing.detail_protection,0.0..=1.0).fixed_decimals(2).text("Detail protection"));
+                ui.checkbox(&mut self.request.deringing.auto_amplitude,"Automatic rebound amplitude");
+                ui.add_enabled(!self.request.deringing.auto_amplitude,egui::Slider::new(&mut self.request.deringing.rebound_fraction,0.01..=0.30).fixed_decimals(2).text("Rebound / edge amplitude"));
+            });
+            ui.horizontal(|ui|{
+                if ui.button("Reset deringing").clicked(){self.request.deringing=DeringingSettings::default();}
+                if ui.button("Load deringing JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                    match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|DeringingSettings::from_json(&s)){
+                        Ok(p)=>self.request.deringing=p,Err(e)=>self.status=format!("Deringing profile: {e:#}"),
+                    }
+                }}
+                if ui.button("Save deringing JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("deringing-profile.json").save_file(){
+                    match serde_json::to_string_pretty(&self.request.deringing).map_err(anyhow::Error::from).and_then(|s|std::fs::write(path,s).map_err(anyhow::Error::from)){
+                        Ok(())=>self.status="Deringing profile saved".into(),Err(e)=>self.status=format!("Deringing profile: {e:#}"),
+                    }
+                }}
+            });
+            ui.separator();
             ui.heading("Chroma alignment / edge correction");
             ui.checkbox(&mut self.request.chroma.enabled,"Enable chroma adjustment");
             ui.add_enabled_ui(self.request.chroma.enabled,|ui|{
@@ -290,7 +314,7 @@ impl Editor {
                 }}
             });
             if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){
-                action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise,self.request.chroma);
+                action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise,self.request.chroma,self.request.deringing);
             }
         });
         if !open{return Action::Close}

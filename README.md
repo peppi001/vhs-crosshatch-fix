@@ -58,6 +58,10 @@ Enable Luma noise reduction in the GUI or Filter Editor. The default is off. Mot
 
 Enable Chroma adjustment in the Filter Editor and use the color comparison view. Horizontal shift moves the chroma image relative to luma, with negative values moving color left. The adjustment interpolates samples with the same carrier phase to preserve hue. Optional bounded edge enhancement can reduce soft color transitions but is not a delayed-echo canceller. Both controls default to zero and the stage defaults to off. Original and corrected previews use their respective chroma signals. The same correction writes the output chroma TBC, preserving burst, blanking and protected rows. Save a separate JSON profile and use `--chroma-profile chroma-profile.json` for CLI processing.
 
+## Optional luma deringing
+
+The edge-local deringing stage runs after crosshatch and optional luma DNR. It matches a damped bipolar residual after strong isolated horizontal transitions, with configurable strength, ringing radius, edge threshold, detail protection and automatic local amplitude estimation. It is experimental, defaults to off, and does not apply global low-pass filtering. The template is based on a measured PAL VHS ringing shape; the radius is scaled to NTSC sample rate. Save/load a separate JSON profile. CLI: `--deringing` or `--deringing-profile deringing-profile.json`. Verify results on representative details; unrelated ringing shapes may need different parameters.
+
 ## Processing
 
 - **PAL (default):** Detail-preserving, narrow two-dimensional notch at the fundamental interference frequency, with chroma-dependent weighting.
