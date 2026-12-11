@@ -11,14 +11,14 @@ pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
     shown:Option<Request>,preview:Option<Preview>,textures:Option<[egui::TextureHandle;3]>,
-    view:View,split:f32,zoom:f32,status:String,
+    view:View,split:f32,zoom:f32,preview_height:f32,status:String,
 }
 impl Editor {
     pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
         let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme};
-        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,view:View::Split,split:0.5,zoom:1.0,status:String::new()})
+        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
     fn update_textures(&mut self,ctx:&egui::Context,p:Preview){
@@ -65,7 +65,7 @@ impl Editor {
     }
     pub fn show(&mut self,ctx:&egui::Context)->Action{
         let mut open=true;let mut action=Action::Keep;
-        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1050.0,740.0]).vscroll(true).show(ctx,|ui|{
+        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1050.0,880.0]).vscroll(true).show(ctx,|ui|{
             let is_pal=self.source.geometry().system==System::PAL;
             ui.label("Real TBC luma preview • single field • nearest-neighbor pixels");
             if is_pal{
@@ -103,7 +103,10 @@ impl Editor {
                 ui.selectable_value(&mut self.view,View::SideBySide,"Side by side");
                 ui.add(egui::Slider::new(&mut self.zoom,0.5..=4.0).text("Zoom"));
             });
-            if self.view==View::Split{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Original / corrected"));}
+            ui.horizontal(|ui|{
+                if self.view==View::Split{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Original / corrected"));}
+                ui.add(egui::Slider::new(&mut self.preview_height,200.0..=1000.0).step_by(10.0).fixed_decimals(0).text("Preview height"));
+            });
             // Always reserve one fixed-height status row, including errors.
             // Never insert/remove a widget when a preview request is pending.
             let status=if self.shown!=Some(self.request){
@@ -115,9 +118,24 @@ impl Editor {
             // Keep the viewport footprint identical before, during and after
             // rendering (including the first result and a failed request).
             let size=egui::vec2(640.0*self.zoom,480.0*self.zoom);
-            egui::ScrollArea::both().id_salt("preview_image")
-                .auto_shrink([false,false]).min_scrolled_height(380.0).max_height(380.0)
-                .show(ui,|ui|{
+            // Keep the entire zoomed image in the scrollable content.
+            // Use solid, permanently visible bars so no pixels are hidden
+            // under a floating scrollbar. Reserve their space on both axes.
+            let viewport_height=self.preview_height;
+            let viewport_width=ui.available_width().max(40.0);
+            ui.scope(|ui|{
+                ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll.bar_width=12.0;
+                egui::ScrollArea::both().id_salt("preview_image")
+                    .auto_shrink([false,false])
+                    .max_width(viewport_width)
+                    .min_scrolled_height(viewport_height)
+                    .max_height(viewport_height)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    // Dragging the split divider must not pan the image.
+                    // Mouse wheel and the two scrollbars remain enabled.
+                    .drag_to_scroll(self.view!=View::Split)
+                    .show(ui,|ui|{
                 if let Some(t)=&self.textures{
                     if self.view==View::SideBySide{
                         ui.horizontal(|ui|{ui.vertical(|ui|{ui.label("Original");ui.image((t[0].id(),size));});ui.vertical(|ui|{ui.label("Corrected");ui.image((t[1].id(),size));});});
@@ -142,6 +160,7 @@ impl Editor {
                 }else{
                     ui.allocate_exact_size(size,egui::Sense::hover());
                 }
+                    });
             });
             ui.separator();
             if self.editable(){
