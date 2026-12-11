@@ -294,16 +294,27 @@ impl Editor {
                 ui.add_enabled(!self.request.deringing.auto_amplitude,egui::Slider::new(&mut self.request.deringing.rebound_fraction,0.01..=0.30).fixed_decimals(2).text("Rebound / edge amplitude"));
                 ui.separator();
                 ui.checkbox(&mut self.request.deringing.fine_text,"Fine text / long rebound");
-                ui.add_enabled_ui(self.request.deringing.fine_text,|ui|{
+                ui.add_enabled_ui(self.request.deringing.fine_text||self.request.deringing.overlap,|ui|{
                     ui.add(egui::Slider::new(&mut self.request.deringing.positive_strength,0.0..=1.0).fixed_decimals(2).text("Positive rebound strength"));
                     ui.add(egui::Slider::new(&mut self.request.deringing.negative_strength,0.0..=1.0).fixed_decimals(2).text("Negative rebound strength"));
                     ui.add(egui::Slider::new(&mut self.request.deringing.rebound_delay,8.0..=24.0).step_by(0.25).fixed_decimals(2).text("Rebound delay (PAL samples)"));
                     ui.add(egui::Slider::new(&mut self.request.deringing.decay_length,16..=48).text("Decay length (PAL samples)"));
                 });
+                ui.separator();
+                ui.heading("Pre-ringing / overlapping edges");
+                ui.checkbox(&mut self.request.deringing.pre_ringing,"Enable pre-ringing correction");
+                ui.checkbox(&mut self.request.deringing.overlap,"Overlapping edge correction")
+                    .on_hover_text("Jointly fit the post- and pre-edge residuals in narrow gaps. Uses the positive, negative and pre-ringing strengths.");
+                ui.add_enabled_ui(self.request.deringing.pre_ringing||self.request.deringing.overlap,|ui|{
+                    ui.add(egui::Slider::new(&mut self.request.deringing.pre_strength,0.0..=1.0).fixed_decimals(2).text("Pre-ringing strength"));
+                    ui.add(egui::Slider::new(&mut self.request.deringing.pre_delay,7.0..=22.0).step_by(0.25).fixed_decimals(2).text("Pre-ringing delay (PAL samples)"));
+                    ui.add(egui::Slider::new(&mut self.request.deringing.pre_radius,16..=40).text("Pre-ringing radius (PAL samples)"));
+                });
             });
             ui.horizontal(|ui|{
                 if ui.button("Reset deringing").clicked(){self.request.deringing=DeringingSettings::default();}
                 if ui.button("Text shadow preset").clicked(){self.request.deringing=DeringingSettings{enabled:true,fine_text:true,..Default::default()};}
+                if ui.button("Two-sided text preset").clicked(){self.request.deringing=DeringingSettings{enabled:true,fine_text:true,pre_ringing:true,overlap:true,..Default::default()};}
                 if ui.button("Load deringing JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
                     match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|DeringingSettings::from_json(&s)){
                         Ok(p)=>self.request.deringing=p,Err(e)=>self.status=format!("Deringing profile: {e:#}"),
