@@ -92,7 +92,7 @@ pub(crate) fn correct(y:&[u16],m:&FieldMeta,g:&Geometry,p:DeringingSettings)->Ve
                 if (11.0..=14.0).contains(&(t as f64/scale)){positive+=v;npositive+=1;}
             }
             let estimate=projection/energy;
-            if estimate<amp*0.035||estimate>amp*0.40||npositive==0||positive/(npositive as f64)<-amp*0.015{continue}
+            if estimate<amp*0.035||estimate>amp*0.40||npositive==0||positive/(npositive as f64) < -amp*0.015{continue}
             let coherence=projection/(residual_energy*energy).sqrt().max(1e-12);
             if coherence<min_coherence{continue}
             let gate=((coherence-min_coherence)/0.25).clamp(0.0,1.0);
