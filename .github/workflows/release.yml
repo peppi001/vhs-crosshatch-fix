@@ -1,5 +1,10 @@
 name: Release
 on:
+  # One-time, explicitly requested stable release. Ordinary pushes cannot publish.
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
   workflow_dispatch:
     inputs:
       publish:
@@ -17,6 +22,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Release v0.2.1 (explicit publication request)'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -40,6 +46,10 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | jq -er '[.packages[] | select(.name == "vhs-crosshatch-fix") | .version] | if length == 1 then .[0] else error("Expected one package") end')
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Unsupported release version: $version" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$version" != "0.2.1" ]]; then
+            echo "The explicit publication request is only for version 0.2.1." >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -101,7 +111,7 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Transfer packages for publication
-        if: inputs.publish
+        if: inputs.publish || github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: release-packages
@@ -111,7 +121,7 @@ jobs:
 
   publish:
     needs: [prepare, package]
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: (inputs.publish || github.event_name == 'push') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -159,7 +169,7 @@ jobs:
           # uploaded assets. The release tag targets the tested commit.
           gh release create "$tag" "$win" "$linux" SHA256SUMS.txt \
             --draft --target "$GITHUB_SHA" --title "VHS Crosshatch Fix $tag" \
-            --notes "Native Windows and Linux builds for PAL and NTSC VHS TBC correction." \
+            --notes "Detail-preserving PAL correction is now the default. The original stronger PAL correction remains available through --pal-extreme and the PAL Extreme GUI checkbox. NTSC correction is unchanged. Native Windows and Linux builds with SHA-256 checksums." \
             --latest=false "${prerelease[@]}"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
