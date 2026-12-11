@@ -34,7 +34,8 @@ fn isolated_worker_matches_cli_and_reports_completion() {
         let input=fixture(dir.path(),system,5);
         let cli=dir.path().join("cli.tbc");
         let gui=dir.path().join("gui.tbc");
-        let settings=vhs_crosshatch_fix::PalSettings{strength:0.6,center_mhz:0.627,..Default::default()};
+        let mut settings=vhs_crosshatch_fix::PalSettings::default();
+        settings.bands[0].enabled=true;settings.bands[0].strength=0.6;
         let json=serde_json::to_string(&settings).unwrap();
         let profile_path=dir.path().join("profile.json");
         fs::write(&profile_path,&json).unwrap();

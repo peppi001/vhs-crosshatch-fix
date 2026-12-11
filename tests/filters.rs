@@ -161,9 +161,50 @@ fn pal_custom_settings_are_validated_and_factory_matches(){
     let run=|p|{let e=Corrector::with_settings(g.clone(),false,p).unwrap();e.finish(&e.prepare(&y,&c,&m).unwrap(),&[])};
     let p=PalSettings::default();
     assert_eq!(run(None),run(Some(p)));
-    assert_eq!(run(Some(PalSettings{strength:0.0,..p})),y);
-    assert!(Corrector::with_settings(g.clone(),false,Some(PalSettings{vertical_width:0.0,..p})).is_err());
+    let mut off=p;for b in &mut off.bands{b.enabled=false;}
+    assert_eq!(run(Some(off)),y);
+    let mut zero=p;zero.bands[1].strength=0.0;assert_eq!(run(Some(zero)),y);
+    let mut invalid=p;invalid.bands[1].vertical_width=0.0;
+    assert!(Corrector::with_settings(g.clone(),false,Some(invalid)).is_err());
     assert!(Corrector::with_settings(g.clone(),true,Some(p)).is_err());
     assert!(Corrector::with_settings(geometry(System::NTSC),false,Some(p)).is_err());
     assert_eq!(PalSettings::from_json(&serde_json::to_string(&p).unwrap()).unwrap(),p);
+}
+
+#[test]
+fn pal_harmonic_bands_are_independent_and_legacy_profiles_load(){
+    use vhs_crosshatch_fix::{PalSettings,PAL_HARMONICS};
+    let g=geometry(System::PAL);
+    let p=PalSettings::default();
+    let n=g.samples();
+    let y:Vec<u16>=(0..n).map(|i|{
+        let x=(i%g.width) as f64;let r=(i/g.width) as f64;
+        let phase=|h:usize|std::f64::consts::TAU*(x*PAL_HARMONICS[h]/17.734375+r*p.bands[h].vertical_center);
+        (30000.0+1000.0*phase(0).cos()+1000.0*phase(1).cos()).round() as u16
+    }).collect();
+    let c:Vec<u16>=(0..n).map(|i|[43767,32767,21767,32767][(i%g.width)%4]).collect();
+    let run=|s|{let e=Corrector::with_settings(g.clone(),false,Some(s)).unwrap();
+        e.finish(&e.prepare(&y,&c,&FieldMeta::default()).unwrap(),&[])};
+    let mut h1=p;h1.bands[0].enabled=true;h1.bands[1].enabled=false;
+    let mut both=p;both.bands[0].enabled=true;
+    let a=run(h1);let b=run(p);let ab=run(both);
+    let amplitude=|data:&[u16],h:usize|{
+        let (mut re,mut im)=(0.0,0.0);
+        for r in 60..240{for x in 260..1000{
+            let phase=std::f64::consts::TAU*(x as f64*PAL_HARMONICS[h]/17.734375+r as f64*p.bands[h].vertical_center);
+            let v=data[r*g.width+x] as f64-30000.0;
+            re+=v*phase.cos();im+=v*phase.sin();
+        }}
+        re.hypot(im)
+    };
+    for h in 0..2{
+        let original=amplitude(&y,h);
+        let (enabled,disabled)=if h==0{(&a,&b)}else{(&b,&a)};
+        assert!(amplitude(enabled,h)<original*0.25);
+        assert!(amplitude(disabled,h)>original*0.85);
+        assert!(amplitude(&ab,h)<original*0.25);
+    }
+    let legacy=r#"{"center_mhz":1.254,"horizontal_width_mhz":0.14,"vertical_center":0.25,"vertical_width":0.035,"strength":0.99,"order":4,"chroma_threshold":300.0,"chroma_ramp":1500.0}"#;
+    assert_eq!(PalSettings::from_json(legacy).unwrap(),p);
+    assert_eq!(PalSettings::from_json(&serde_json::to_string(&both).unwrap()).unwrap(),both);
 }

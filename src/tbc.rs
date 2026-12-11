@@ -534,7 +534,7 @@ mod streaming_tests{
     #[test]
     fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None);}
     #[test]
-    fn custom_pal_preview_matches_full_job(){exercise(System::PAL,false,Some(PalSettings{strength:0.6,center_mhz:0.627,..Default::default()}));}
+    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p));}
     #[test]
     fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None);}
 }

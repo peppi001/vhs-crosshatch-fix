@@ -5,7 +5,7 @@ mod ntsc;
 mod pal;
 pub mod tbc;
 mod settings;
-pub use settings::PalSettings;
+pub use settings::{PalBand,PalSettings,PAL_HARMONICS};
 use dsp::Shape;
 use serde::Deserialize;
 

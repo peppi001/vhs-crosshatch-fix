@@ -1,7 +1,7 @@
 //! Experimental asynchronous luma preview and PAL notch editor.
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,mpsc}};
-use vhs_crosshatch_fix::{PalSettings,System,tbc::{Preview,PreviewSource}};
+use vhs_crosshatch_fix::{PalSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
 #[derive(Clone,Copy,PartialEq)]
 struct Request {field:usize,settings:Option<PalSettings>,extreme:bool}
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -65,7 +65,7 @@ impl Editor {
     }
     pub fn show(&mut self,ctx:&egui::Context)->Action{
         let mut open=true;let mut action=Action::Keep;
-        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1050.0,880.0]).vscroll(true).show(ctx,|ui|{
+        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1200.0,880.0]).vscroll(true).show(ctx,|ui|{
             let is_pal=self.source.geometry().system==System::PAL;
             ui.label("Real TBC luma preview • single field • nearest-neighbor pixels");
             if is_pal{
@@ -164,15 +164,50 @@ impl Editor {
             });
             ui.separator();
             if self.editable(){
-                ui.heading("PAL Detail / Custom notch");
-                ui.add(egui::Slider::new(&mut self.settings.center_mhz,0.2..=4.5).fixed_decimals(3).text("Center (MHz)"));
-                ui.add(egui::Slider::new(&mut self.settings.horizontal_width_mhz,0.01..=0.5).fixed_decimals(3).text("Horizontal width (MHz)"));
-                ui.add(egui::Slider::new(&mut self.settings.vertical_center,0.0..=0.5).fixed_decimals(3).text("Vertical center (cycles/line)"));
-                ui.add(egui::Slider::new(&mut self.settings.vertical_width,0.005..=0.2).fixed_decimals(3).text("Vertical width (cycles/line)"));
-                ui.add(egui::Slider::new(&mut self.settings.strength,0.0..=0.99).fixed_decimals(3).text("Strength"));
-                ui.horizontal(|ui|{ui.label("Order");for order in [2,4,6,8]{ui.selectable_value(&mut self.settings.order,order,order.to_string());}});
-                ui.add(egui::Slider::new(&mut self.settings.chroma_threshold,0.0..=15000.0).text("Chroma threshold"));
-                ui.add(egui::Slider::new(&mut self.settings.chroma_ramp,1.0..=15000.0).text("Chroma ramp"));
+                ui.heading("PAL harmonic filters");
+                ui.label("Enable each notch independently. Factory Detail uses H2 only.");
+                ui.label("Additional bands use experimental 2D notches, not the factory Extreme stages.");
+                // Fixed column order and fixed widget sizes prevent layout jumps
+                // when a band is disabled or the asynchronous preview changes.
+                egui::ScrollArea::horizontal().id_salt("harmonic_controls").auto_shrink([false,true]).show(ui,|ui|{
+                    egui::Grid::new("harmonic_grid").striped(true).spacing([12.0,6.0]).show(ui,|ui|{
+                        ui.strong("Harmonic");
+                        for (i,band) in self.settings.bands.iter_mut().enumerate(){
+                            ui.push_id(("enable",i),|ui|{
+                                ui.checkbox(&mut band.enabled,format!("H{}  {:.3} MHz",i+1,PAL_HARMONICS[i]));
+                            });
+                        }
+                        ui.end_row();
+                        for (row,label) in [
+                            "Center (MHz)","Horizontal width (MHz)","Vertical center (cy/line)",
+                            "Vertical width (cy/line)","Strength","Order","Chroma threshold","Chroma ramp"
+                        ].iter().enumerate(){
+                            ui.label(*label);
+                            for (i,band) in self.settings.bands.iter_mut().enumerate(){
+                                ui.push_id((row,i),|ui|{
+                                    ui.add_enabled_ui(band.enabled,|ui|{
+                                        ui.spacing_mut().slider_width=72.0;
+                                        match row{
+                                            0=>{ui.add(egui::Slider::new(&mut band.center_mhz,0.2..=4.5).fixed_decimals(3));},
+                                            1=>{ui.add(egui::Slider::new(&mut band.horizontal_width_mhz,0.01..=0.5).fixed_decimals(3));},
+                                            2=>{ui.add(egui::Slider::new(&mut band.vertical_center,0.0..=0.5).fixed_decimals(3));},
+                                            3=>{ui.add(egui::Slider::new(&mut band.vertical_width,0.005..=0.2).fixed_decimals(3));},
+                                            4=>{ui.add(egui::Slider::new(&mut band.strength,0.0..=0.99).fixed_decimals(3));},
+                                            5=>{ui.horizontal(|ui|{for order in [2,4,6,8]{ui.selectable_value(&mut band.order,order,order.to_string());}});},
+                                            6=>{ui.add(egui::Slider::new(&mut band.chroma_threshold,0.0..=15000.0).fixed_decimals(0));},
+                                            _=>{ui.add(egui::Slider::new(&mut band.chroma_ramp,1.0..=15000.0).fixed_decimals(0));},
+                                        }
+                                    });
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.horizontal(|ui|{
+                    if ui.button("Enable all").clicked(){for b in &mut self.settings.bands{b.enabled=true;}}
+                    if ui.button("Disable all").clicked(){for b in &mut self.settings.bands{b.enabled=false;}}
+                });
                 ui.horizontal(|ui|{
                     if ui.button("Reset to factory").clicked(){self.settings=PalSettings::default();}
                     if ui.button("Load JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){

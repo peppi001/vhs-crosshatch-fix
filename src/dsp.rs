@@ -678,9 +678,9 @@ fn fft2(a:&mut [C],s:Shape,inverse:bool){
         .for_each_init(||vec![C::default();col.get_inplace_scratch_len()],|scratch,r|col.process_with_scratch(r,scratch));
     a.copy_from_slice(&transpose(&t,s.transpose()));
 }
-fn pal_notch_mask(p:Shape,fs:f64,detail:Option<&crate::PalSettings>)->Arc<Vec<f64>>{
+fn pal_notch_mask(p:Shape,fs:f64,detail:Option<&crate::PalBand>)->Arc<Vec<f64>>{
     PAL_NOTCH_MASKS.with(|cache|{
-        let key=(p.h,p.w,fs.to_bits(),detail.map(crate::PalSettings::mask_key));
+        let key=(p.h,p.w,fs.to_bits(),detail.map(crate::PalBand::mask_key));
         let mut cache=cache.borrow_mut();
         if let Some(mask)=cache.get(&key){return mask.clone()}
         let mask:Vec<f64>=(0..p.len()).map(|i|{
@@ -695,7 +695,7 @@ fn pal_notch_mask(p:Shape,fs:f64,detail:Option<&crate::PalSettings>)->Arc<Vec<f6
             1.0-(1.0-0.97*m1)*(1.0-0.97*m2)
         }).collect();
         let mask=Arc::new(mask);
-        if cache.len()>=4{cache.clear();}
+        if cache.len()>=8{cache.clear();}
         cache.insert(key,mask.clone());
         mask
     })
@@ -720,10 +720,10 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
 pub(crate) fn pal_notch_packed(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
     pal_notch_packed_profile(a,s,fs,None)
 }
-pub(crate) fn pal_detail_notch(a:&[f64],s:Shape,fs:f64,settings:&crate::PalSettings)->Vec<f64>{
+pub(crate) fn pal_detail_notch(a:&[f64],s:Shape,fs:f64,settings:&crate::PalBand)->Vec<f64>{
     pal_notch_packed_profile(a,s,fs,Some(settings))
 }
-fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::PalSettings>)->Vec<f64>{
+fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::PalBand>)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
     let half=p.w/2+1;
