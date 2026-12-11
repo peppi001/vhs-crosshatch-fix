@@ -106,3 +106,30 @@ mod tests{
         }
     }
 }
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    #[test]
+    fn bounded_edge_enhancement_steepens_soft_transition() {
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let m=FieldMeta::default();
+        let c:Vec<u16>=(0..g.samples()).map(|i|{
+            let x=i%g.width;
+            let t=((x as f64-500.0)/24.0).clamp(-1.0,1.0);
+            let amp=2000.0+6000.0*(0.5+0.5*t.sin()/1.0_f64.sin());
+            (32767.0+[amp,amp/2.0,-amp,-amp/2.0][x%4]).round() as u16
+        }).collect();
+        let p=ChromaSettings{enabled:true,edge_strength:0.8,edge_radius_us:1.0,..Default::default()};
+        let out=correct(&c,&m,&g,p);
+        let row=100*g.width;
+        assert!(out[row+516]>c[row+516]);
+        assert!(out[row+484]<c[row+484]);
+        for x in 460..540{
+            let v=out[row+x];
+            let phase=x%4;
+            let (lo,hi)=match phase{0=>(34767,40767),1=>(33767,36767),2=>(24767,30767),_=>(28767,31767)};
+            assert!((lo..=hi).contains(&v));
+        }
+    }
+}

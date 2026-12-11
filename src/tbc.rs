@@ -556,7 +556,7 @@ mod queued_writer_tests{
 #[cfg(test)]
 mod streaming_tests{
     use super::*;
-    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings){
+    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings){
         let dir=tempfile::tempdir().unwrap();
         let input=dir.path().join("input.tbc");
         let chroma=companion(&input);
@@ -572,7 +572,8 @@ mod streaming_tests{
         for i in 0..count{
             for x in 0..g.samples(){
                 let y=(28000+(x*71+i*123)%5000) as u16;
-                let c=[43767u16,32767,21767,32767][(x%g.width+i)%4];
+                let amp=if chroma_adjust.active()&&(x%g.width)<500{4000i32}else{11000};
+                let c=(32767+[amp,0,-amp,0][(x%g.width+i)%4]) as u16;
                 y_bytes.extend_from_slice(&y.to_le_bytes());
                 c_bytes.extend_from_slice(&c.to_le_bytes());
             }
@@ -592,6 +593,7 @@ mod streaming_tests{
             let out=dir.path().join(format!("out-{workers}.tbc"));
             let mut job=production_job_with_settings(input.clone(),Some(out.clone()),pal_extreme,pal_settings).unwrap();
             job.noise=noise;
+            job.chroma_adjust=chroma_adjust;
             let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
             let mut seen=0usize;
             let result=pool.install(||run(&job,&stop,|p|{
@@ -599,13 +601,24 @@ mod streaming_tests{
             })).unwrap();
             assert_eq!(seen,count);
             assert_eq!(result,out);
-            assert_eq!(fs::read(companion(&out)).unwrap(),c_bytes);
+            let actual_c=fs::read(companion(&out)).unwrap();
+            if chroma_adjust.active(){
+                let (_,meta)=load(&append(&input,".json")).unwrap();
+                let mut expected_c=Vec::new();
+                for (i,bytes) in c_bytes.chunks_exact(g.samples()*2).enumerate(){
+                    let src:Vec<u16>=bytes.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])).collect();
+                    let dst=crate::chroma_adjust::correct(&src,&meta[i],&g,chroma_adjust);
+                    expected_c.extend(dst.iter().flat_map(|v|v.to_le_bytes()));
+                }
+                assert_eq!(actual_c,expected_c);
+                assert_ne!(actual_c,c_bytes);
+            }else{assert_eq!(actual_c,c_bytes);}
             assert_eq!(fs::read(append(&out,".json")).unwrap(),json);
             let actual=fs::read(&out).unwrap();
             assert_eq!(actual.len(),y_bytes.len());
             let preview=PreviewSource::open(input.clone()).unwrap();
             // Field 2 has valid same-parity temporal neighbors; field 3 is a duplicate.
-            let p=preview.render_with_noise(2,pal_extreme,pal_settings,noise).unwrap();
+            let p=preview.render_with_adjustments(2,pal_extreme,pal_settings,noise,chroma_adjust).unwrap();
             let (top,bottom)=g.bounds();
             let mut expected=Vec::new();
             for r in top..bottom{for x in g.x0..g.x1{let i=(2*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
@@ -624,15 +637,17 @@ mod streaming_tests{
         assert!(!append(&cancelled_output,".json").exists());
     }
     #[test]
-    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None,NoiseSettings::default());}
+    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings::default());}
     #[test]
-    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None,NoiseSettings::default());}
+    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None,NoiseSettings::default(),ChromaSettings::default());}
     #[test]
-    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p),NoiseSettings::default());}
+    fn custom_pal_preview_matches_full_job(){let mut p=PalSettings::default();p.bands[0].enabled=true;p.bands[0].strength=0.6;exercise(System::PAL,false,Some(p),NoiseSettings::default(),ChromaSettings::default());}
     #[test]
-    fn pal_dnr_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()});}
+    fn pal_dnr_preview_matches_streaming(){exercise(System::PAL,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default());}
     #[test]
-    fn ntsc_dnr_preview_matches_streaming(){exercise(System::NTSC,false,None,NoiseSettings{enabled:true,..Default::default()});}
+    fn ntsc_dnr_preview_matches_streaming(){exercise(System::NTSC,false,None,NoiseSettings{enabled:true,..Default::default()},ChromaSettings::default());}
     #[test]
-    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None,NoiseSettings::default());}
+    fn chroma_adjustment_writes_corrected_companion(){exercise(System::PAL,false,None,NoiseSettings::default(),ChromaSettings{enabled:true,horizontal_shift:-9.25,edge_strength:0.4,..Default::default()});}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None,NoiseSettings::default(),ChromaSettings::default());}
 }
