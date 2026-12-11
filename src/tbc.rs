@@ -1,5 +1,5 @@
 //! TBC input/output adapter. The filter library does not depend on file paths.
-use crate::{Corrector,FieldMeta,Geometry,Prepared,System};
+use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 use rayon::prelude::*;
@@ -12,9 +12,9 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool}
+pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>}
 #[derive(Clone,Debug)]
-pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
+pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool,pal_custom:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
 fn sibling(p:&Path,s:&str)->PathBuf{
     let mut name=p.file_stem().unwrap_or_default().to_os_string();name.push(s);p.with_file_name(name)
@@ -37,9 +37,51 @@ pub fn production_job(input:PathBuf,output:Option<PathBuf>)->Result<Job>{
     production_job_with_profile(input,output,false)
 }
 pub fn production_job_with_profile(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool)->Result<Job>{
+    production_job_with_settings(input,output,pal_extreme,None)
+}
+pub fn production_job_with_settings(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Job>{
     let (geometry,_)=inspect(&input)?;
-    ensure!(!pal_extreme||geometry.system==System::PAL,"--pal-extreme requires PAL input");
-    Ok(Job{input,output,pal_extreme})
+    Corrector::with_settings(geometry,pal_extreme,pal_settings)?;
+    Ok(Job{input,output,pal_extreme,pal_settings})
+}
+/// Random-access preview using the exact production corrector and neighbor selection.
+pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>}
+pub struct Preview {pub width:usize,pub height:usize,pub original:Vec<u16>,pub corrected:Vec<u16>}
+impl PreviewSource {
+    pub fn open(input:PathBuf)->Result<Self>{
+        let chroma=companion(&input);
+        let (geometry,fields)=load(&append(&input,".json"))?;
+        let expected=(geometry.samples() as u64).checked_mul(fields.len() as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
+        for p in [&input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
+        Ok(Self{input,chroma,geometry,fields})
+    }
+    pub fn geometry(&self)->&Geometry{&self.geometry}
+    pub fn field_count(&self)->usize{self.fields.len()}
+    pub fn render(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Preview>{
+        ensure!(index<self.fields.len(),"Field index out of range");
+        let engine=Corrector::with_settings(self.geometry.clone(),pal_extreme,pal_settings)?;
+        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings};
+        let stop=AtomicBool::new(false);
+        let read=|i|{
+            let mut reader=BatchReader::new(&job,&self.chroma,self.geometry.samples(),i)?;
+            reader.read(1,&stop)?.fields.pop().context("Missing preview field")
+        };
+        let (y,c)=read(index)?;
+        let p=engine.prepare(&y,&c,&self.fields[index])?;
+        let mut neighbors=Vec::new();
+        if pal_extreme {
+            for i in pal_neighbors(&self.fields,index){
+                let (ny,nc)=read(i)?;
+                neighbors.push((engine.prepare(&ny,&nc,&self.fields[i])?,index.abs_diff(i)));
+            }
+        }
+        let refs:Vec<_>=neighbors.iter().map(|(p,d)|(p,*d)).collect();
+        let corrected=engine.finish(&p,&refs);
+        let g=&self.geometry;
+        let (top,bottom)=g.bounds();
+        let crop=|samples:&[u16]|(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect();
+        Ok(Preview{width:g.x1-g.x0,height:bottom-top,original:crop(&y),corrected:crop(&corrected)})
+    }
 }
 fn cancelled(stop:&AtomicBool)->Result<()>{ensure!(!stop.load(Ordering::Relaxed),"Cancelled");Ok(())}
 fn output_exists(p:&Path)->bool{fs::symlink_metadata(p).is_ok()}
@@ -322,13 +364,13 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     let n=geometry.samples();let total=fields.len();
     let expected=(n as u64).checked_mul(total as u64).and_then(|v|v.checked_mul(2)).context("TBC size overflow")?;
     for p in [&job.input,&chroma]{ensure!(fs::metadata(p)?.len()==expected,"File size does not match JSON: {}",p.display());}
-    let engine=Corrector::with_pal_extreme(geometry.clone(),job.pal_extreme)?;
+    let engine=Corrector::with_settings(geometry.clone(),job.pal_extreme,job.pal_settings)?;
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut y_stage=tempfile::NamedTempFile::new_in(parent)?;
     let c_stage=tempfile::NamedTempFile::new_in(parent)?;
     let mut j_stage=tempfile::NamedTempFile::new_in(parent)?;
-    progress(Progress::Started{geometry:geometry.clone(),fields:total,pal_extreme:job.pal_extreme});
+    progress(Progress::Started{geometry:geometry.clone(),fields:total,pal_extreme:job.pal_extreme,pal_custom:job.pal_settings.is_some()});
     let started=Instant::now();
     let mut timing=IoTiming::default();
     let write_seconds;
@@ -467,6 +509,12 @@ mod streaming_tests{
             assert_eq!(fs::read(append(&out,".json")).unwrap(),json);
             let actual=fs::read(&out).unwrap();
             assert_eq!(actual.len(),y_bytes.len());
+            let preview=PreviewSource::open(input.clone()).unwrap();
+            let p=preview.render(3,pal_extreme,None).unwrap();
+            let (top,bottom)=g.bounds();
+            let mut expected=Vec::new();
+            for r in top..bottom{for x in g.x0..g.x1{let i=(3*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
+            assert_eq!(p.corrected,expected);
             if let Some(expected)=&reference{assert_eq!(&actual,expected);}
             else{reference=Some(actual);}
             assert!(run(&job,&stop,|_|{}).is_err(),"must not overwrite existing output");

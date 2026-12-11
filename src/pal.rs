@@ -270,7 +270,7 @@ fn sparse_analysis(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<f64>,Vec<f6
     (ch,amp,unit)
 }
 /// Detail-preserving PAL profile: only the fundamental and its two line-phase orientations.
-pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<u16>,[f64;3]){
+pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,settings:&crate::PalSettings)->(Vec<u16>,[f64;3]){
     let s=g.shape();
     let began=Instant::now();
     let ch=analysis_blur_packed(&chroma_magnitude_rows(c,s),s,1.2,5.0);
@@ -279,7 +279,7 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<u
     let crop=Shape{h:286,w:g.x1-g.x0};
     let mut a=Vec::with_capacity(crop.len());
     for r in 24..310{a.extend(y[r*s.w+g.x0..r*s.w+g.x1].iter().map(|&v|v as f64));}
-    let residual=pal_detail_notch(&a,crop,FS);
+    let residual=pal_detail_notch(&a,crop,FS,settings);
     let notch=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let mut out=y.to_vec();
@@ -290,7 +290,7 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<u
             let i=yy*crop.w+x;
             let dst=r*s.w+g.x0+x;
             let fade=(yy.min(crop.h-1-yy) as f64/6.0).min(1.0)*(x.min(crop.w-1-x) as f64/12.0).min(1.0);
-            let gate=smooth((ch[dst]-300.0)/1500.0)*fade;
+            let gate=smooth((ch[dst]-settings.chroma_threshold)/settings.chroma_ramp)*fade;
             out[dst]=u16_round(a[i]-gate*residual[i]);
         }
     }

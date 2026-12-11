@@ -150,3 +150,20 @@ fn pal_detail_matches_python_reference(){
     }
     assert!(Corrector::with_pal_extreme(geometry(System::NTSC),true).is_err());
 }
+
+#[test]
+fn pal_custom_settings_are_validated_and_factory_matches(){
+    use vhs_crosshatch_fix::PalSettings;
+    let g=geometry(System::PAL);let n=g.samples();
+    let y:Vec<u16>=(0..n).map(|i|(28000+i*71%5000) as u16).collect();
+    let c:Vec<u16>=(0..n).map(|i|[43767,32767,21767,32767][(i%g.width)%4]).collect();
+    let m=FieldMeta::default();
+    let run=|p|{let e=Corrector::with_settings(g.clone(),false,p).unwrap();e.finish(&e.prepare(&y,&c,&m).unwrap(),&[])};
+    let p=PalSettings::default();
+    assert_eq!(run(None),run(Some(p)));
+    assert_eq!(run(Some(PalSettings{strength:0.0,..p})),y);
+    assert!(Corrector::with_settings(g.clone(),false,Some(PalSettings{vertical_width:0.0,..p})).is_err());
+    assert!(Corrector::with_settings(g.clone(),true,Some(p)).is_err());
+    assert!(Corrector::with_settings(geometry(System::NTSC),false,Some(p)).is_err());
+    assert_eq!(PalSettings::from_json(&serde_json::to_string(&p).unwrap()).unwrap(),p);
+}

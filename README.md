@@ -46,6 +46,10 @@ The GUI runs the same executable as an isolated, console-free processing worker 
 
 To specify a different output filename, use `--output` or the GUI output file selector.
 
+## Experimental filter editor
+
+Open **Filter Editor** after selecting a TBC input. Navigate individual fields, compare real original and corrected luma in split, side-by-side, or difference views, and adjust PAL Detail notch parameters. Preview uses the same engine as the full job. PAL Extreme and NTSC have factory previews only. Save/load a custom PAL JSON profile or apply the settings to a full correction job. CLI: `vhs-crosshatch-fix recording.tbc --profile pal-profile.json`. The experimental editor does not decode color or play video yet.
+
 ## Processing
 
 - **PAL (default):** Detail-preserving, narrow two-dimensional notch at the fundamental interference frequency, with chroma-dependent weighting.

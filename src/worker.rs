@@ -28,8 +28,9 @@ pub struct Event {
 
 fn event(p: Progress, line: Option<String>) -> Event {
     let update = match p {
-        Progress::Started { geometry, fields, pal_extreme } => Update::Started { system: match geometry.system {
+        Progress::Started { geometry, fields, pal_extreme, pal_custom } => Update::Started { system: match geometry.system {
             vhs_crosshatch_fix::System::PAL if pal_extreme => "PAL Extreme".into(),
+            vhs_crosshatch_fix::System::PAL if pal_custom => "PAL Custom".into(),
             vhs_crosshatch_fix::System::PAL => "PAL Detail".into(),
             vhs_crosshatch_fix::System::NTSC => "NTSC".into(),
         }, fields },
@@ -64,6 +65,7 @@ pub fn run(job: &Job) -> Result<()> {
             rayon::current_num_threads(), std::process::id())),
         update: None,
     })?;
+    if let Some(p)=job.pal_settings{send(&mut out,&Event{line:Some(format!("Custom PAL settings: {}",serde_json::to_string(&p)?)),update:None})?;}
     let mut reporter = Reporter::new();
     let mut throttle = GuiThrottle::new();
     let mut pipe_error = None;
@@ -94,6 +96,7 @@ pub fn supervise(job: &Job, stop: &AtomicBool, mut receive: impl FnMut(Event) + 
         .env(WORKER_ENV, "1")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if job.pal_extreme {cmd.arg("--pal-extreme");}
+    if let Some(p)=job.pal_settings{cmd.arg("--profile-json").arg(serde_json::to_string(&p)?);}
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -1,0 +1,150 @@
+//! Experimental asynchronous luma preview and PAL notch editor.
+use eframe::egui;
+use std::{path::PathBuf,sync::{Arc,mpsc}};
+use vhs_crosshatch_fix::{PalSettings,System,tbc::{Preview,PreviewSource}};
+#[derive(Clone,Copy,PartialEq)]
+struct Request {field:usize,settings:Option<PalSettings>,extreme:bool}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum View {Original,Corrected,Split,Difference,SideBySide}
+pub enum Action {Keep,Close,Apply(PalSettings)}
+pub struct Editor {
+    source:Arc<PreviewSource>,request:Request,settings:PalSettings,
+    pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
+    shown:Option<Request>,preview:Option<Preview>,textures:Option<[egui::TextureHandle;3]>,
+    view:View,split:f32,zoom:f32,status:String,
+}
+impl Editor {
+    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>)->anyhow::Result<Self>{
+        let source=Arc::new(PreviewSource::open(path)?);
+        let settings=custom.unwrap_or_default();
+        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme};
+        Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,view:View::Split,split:0.5,zoom:1.0,status:String::new()})
+    }
+    fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
+    fn update_textures(&mut self,ctx:&egui::Context,p:Preview){
+        let size=[p.width,p.height];
+        let to_gray=|v:u16|(((v as f64-14745.6)/(59417.6-14745.6)*255.0).round().clamp(0.0,255.0)) as u8;
+        let a:Vec<_>=p.original.iter().copied().map(to_gray).collect();
+        let b:Vec<_>=p.corrected.iter().copied().map(to_gray).collect();
+        let d:Vec<_>=p.original.iter().zip(&p.corrected).map(|(&a,&b)|(128.0+(a as f64-b as f64)*4.0/175.184).round().clamp(0.0,255.0) as u8).collect();
+        self.textures=Some([
+            ctx.load_texture("original",egui::ColorImage::from_gray(size,&a),egui::TextureOptions::NEAREST),
+            ctx.load_texture("corrected",egui::ColorImage::from_gray(size,&b),egui::TextureOptions::NEAREST),
+            ctx.load_texture("difference",egui::ColorImage::from_gray(size,&d),egui::TextureOptions::NEAREST),
+        ]);
+        self.preview=Some(p);
+    }
+    fn poll(&mut self,ctx:&egui::Context){
+        let result=self.pending.as_ref().map(|rx|rx.try_recv());
+        match result{
+            Some(Ok((request,result)))=>{
+                self.pending=None;
+                if request==self.request{
+                    self.shown=Some(request);
+                    match result{
+                        Ok(p)=>{self.update_textures(ctx,p);self.status="Preview ready".into();},
+                        Err(e)=>{self.status=e;self.textures=None;self.preview=None;},
+                    }
+                }
+            },
+            Some(Err(mpsc::TryRecvError::Disconnected))=>{
+                self.pending=None;self.shown=Some(self.request);self.status="Preview worker stopped".into();self.textures=None;
+            },
+            _=>{},
+        }
+        if self.pending.is_none()&&self.shown!=Some(self.request){
+            let source=self.source.clone();let request=self.request;let ctx=ctx.clone();
+            let (tx,rx)=mpsc::channel();
+            self.pending=Some(rx);self.status="Calculating preview…".into();
+            std::thread::spawn(move||{
+                let result=source.render(request.field,request.extreme,request.settings).map_err(|e|format!("{e:#}"));
+                let _=tx.send((request,result));ctx.request_repaint();
+            });
+        }
+        if self.pending.is_some(){ctx.request_repaint_after(std::time::Duration::from_millis(40));}
+    }
+    pub fn show(&mut self,ctx:&egui::Context)->Action{
+        let mut open=true;let mut action=Action::Keep;
+        egui::Window::new("Advanced Filter Editor").open(&mut open).default_size([1050.0,740.0]).vscroll(true).show(ctx,|ui|{
+            let is_pal=self.source.geometry().system==System::PAL;
+            ui.label("Real TBC luma preview • single field • nearest-neighbor pixels");
+            if is_pal{
+                ui.checkbox(&mut self.request.extreme,"Preview PAL Extreme (factory)");
+            }
+            ui.horizontal(|ui|{
+                if ui.button("Previous").clicked(){self.request.field=self.request.field.saturating_sub(1);}
+                if ui.button("Next").clicked(){self.request.field=(self.request.field+1).min(self.source.field_count()-1);}
+                let max=self.source.field_count();
+                let mut n=self.request.field+1;
+                ui.add(egui::DragValue::new(&mut n).range(1..=max).prefix("Field "));
+                self.request.field=n-1;
+                ui.label(format!("/ {max}"));
+            });
+            ui.horizontal(|ui|{
+                ui.selectable_value(&mut self.view,View::Original,"Original");
+                ui.selectable_value(&mut self.view,View::Corrected,"Corrected");
+                ui.selectable_value(&mut self.view,View::Split,"Split");
+                ui.selectable_value(&mut self.view,View::Difference,"Difference ×4");
+                ui.selectable_value(&mut self.view,View::SideBySide,"Side by side");
+                ui.add(egui::Slider::new(&mut self.zoom,0.5..=4.0).text("Zoom"));
+            });
+            if self.view==View::Split{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Original / corrected"));}
+            if let Some(t)=&self.textures{
+                if self.shown!=Some(self.request){ui.label("Previous preview (updating…)");}
+                // Display a single field with vertical line doubling and a 4:3 image aspect.
+                let size=egui::vec2(640.0*self.zoom,480.0*self.zoom);
+                egui::ScrollArea::both().id_salt("preview_image").max_height(380.0).show(ui,|ui|{
+                    if self.view==View::SideBySide{
+                        ui.horizontal(|ui|{ui.vertical(|ui|{ui.label("Original");ui.image((t[0].id(),size));});ui.vertical(|ui|{ui.label("Corrected");ui.image((t[1].id(),size));});});
+                    }else if self.view==View::Split{
+                        let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
+                        if response.dragged()||response.clicked(){if let Some(pos)=response.interact_pointer_pos(){self.split=((pos.x-rect.left())/rect.width()).clamp(0.0,1.0);}}
+                        let x=rect.left()+rect.width()*self.split;
+                        let uv=egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0));
+                        ui.painter().image(t[1].id(),rect,uv,egui::Color32::WHITE);
+                        let left=egui::Rect::from_min_max(rect.min,egui::pos2(x,rect.bottom()));
+                        ui.painter().with_clip_rect(left.intersect(ui.clip_rect())).image(t[0].id(),rect,uv,egui::Color32::WHITE);
+                        ui.painter().line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],egui::Stroke::new(1.5,egui::Color32::WHITE));
+                    }else{
+                        let i=match self.view{View::Original=>0,View::Difference=>2,_=>1};
+                        ui.image((t[i].id(),size));
+                    }
+                });
+            }
+            ui.label(&self.status);
+            ui.separator();
+            if self.editable(){
+                ui.heading("PAL Detail / Custom notch");
+                ui.add(egui::Slider::new(&mut self.settings.center_mhz,0.2..=4.5).fixed_decimals(3).text("Center (MHz)"));
+                ui.add(egui::Slider::new(&mut self.settings.horizontal_width_mhz,0.01..=0.5).fixed_decimals(3).text("Horizontal width (MHz)"));
+                ui.add(egui::Slider::new(&mut self.settings.vertical_center,0.0..=0.5).fixed_decimals(3).text("Vertical center (cycles/line)"));
+                ui.add(egui::Slider::new(&mut self.settings.vertical_width,0.005..=0.2).fixed_decimals(3).text("Vertical width (cycles/line)"));
+                ui.add(egui::Slider::new(&mut self.settings.strength,0.0..=0.99).fixed_decimals(3).text("Strength"));
+                ui.horizontal(|ui|{ui.label("Order");for order in [2,4,6,8]{ui.selectable_value(&mut self.settings.order,order,order.to_string());}});
+                ui.add(egui::Slider::new(&mut self.settings.chroma_threshold,0.0..=15000.0).text("Chroma threshold"));
+                ui.add(egui::Slider::new(&mut self.settings.chroma_ramp,1.0..=15000.0).text("Chroma ramp"));
+                ui.horizontal(|ui|{
+                    if ui.button("Reset to factory").clicked(){self.settings=PalSettings::default();}
+                    if ui.button("Load JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                        match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|PalSettings::from_json(&s)){
+                            Ok(p)=>self.settings=p,Err(e)=>self.status=format!("Profile: {e:#}"),
+                        }
+                    }}
+                    if ui.button("Save JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("pal-profile.json").save_file(){
+                        match serde_json::to_string_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|s|std::fs::write(path,s).map_err(anyhow::Error::from)){
+                            Ok(())=>self.status="Profile saved".into(),Err(e)=>self.status=format!("Profile: {e:#}"),
+                        }
+                    }}
+                });
+                self.request.settings=Some(self.settings);
+                if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){action=Action::Apply(self.settings);}
+            }else{
+                self.request.settings=None;
+                ui.label("Factory preview only. Advanced controls for this algorithm are not yet available.");
+            }
+        });
+        if !open{return Action::Close}
+        if matches!(action,Action::Keep){self.poll(ctx);}
+        action
+    }
+}

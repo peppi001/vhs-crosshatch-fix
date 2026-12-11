@@ -1,6 +1,6 @@
 [package]
 name = "vhs-crosshatch-fix"
-version = "0.2.1"
+version = "0.3.0-alpha.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Phase-selective PAL and NTSC VHS TBC interference correction"

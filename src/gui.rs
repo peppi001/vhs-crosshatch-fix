@@ -1,21 +1,23 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
-use vhs_crosshatch_fix::{tbc,System};
+use vhs_crosshatch_fix::{tbc,System,PalSettings};
+use crate::editor::Editor;
 use crate::{report,worker::{self,Update}};
 enum Event{Progress(worker::Event),Finished(Result<PathBuf,String>)}
 struct App {
-    input:String,output:String,profile:String,pal_input:bool,pal_extreme:bool,
+    input:String,output:String,profile:String,pal_input:bool,pal_extreme:bool,custom:Option<PalSettings>,editor:Option<Editor>,
     status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,custom:None,editor:None,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
         self.input=p.to_string_lossy().into_owned();self.output=tbc::default_output(&p).to_string_lossy().into_owned();
         self.pal_input=false;
+        self.custom=None;self.editor=None;
         self.profile=match tbc::inspect(&p){Ok((g,n))=>{self.pal_input=g.system==System::PAL;format!("{:?} | {} × {} | {} fields",g.system,g.width,g.height,n)},Err(e)=>format!("Metadata: {e:#}")};
         if !self.pal_input{self.pal_extreme=false;}
     }
@@ -23,7 +25,7 @@ impl App {
         if self.input.trim().is_empty(){self.status="Select an input file.".into();return}
         self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();
         let output=if self.output.trim().is_empty(){None}else{Some(PathBuf::from(self.output.trim()))};
-        let job=match tbc::production_job_with_profile(PathBuf::from(self.input.trim()),output,self.pal_extreme){
+        let job=match tbc::production_job_with_settings(PathBuf::from(self.input.trim()),output,self.pal_extreme,self.custom){
             Ok(job)=>job,Err(e)=>{self.status=format!("{e:#}");return;}
         };
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
@@ -83,13 +85,24 @@ impl eframe::App for App{
                     if ui.button("Browse…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).pick_file(){self.select(p);}}
                 });
                 ui.label(&self.profile);
-                ui.add_enabled(self.pal_input,egui::Checkbox::new(&mut self.pal_extreme,"PAL Extreme (stronger correction)"))
-                    .on_hover_text("Use the original strong PAL correction. Unchecked: detail-preserving PAL default. NTSC is unchanged.");
+                if ui.add_enabled(self.pal_input,egui::Checkbox::new(&mut self.pal_extreme,"PAL Extreme (stronger correction)"))
+                    .on_hover_text("Use the original strong PAL correction. Unchecked: detail-preserving PAL default or custom settings.").changed(){self.custom=None;self.editor=None;}
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(!self.input.trim().is_empty()&&self.editor.is_none(),egui::Button::new("Filter Editor…")).clicked(){
+                        match Editor::open(PathBuf::from(self.input.trim()),self.pal_extreme,self.custom){
+                            Ok(e)=>self.editor=Some(e),Err(e)=>self.status=format!("{e:#}"),
+                        }
+                    }
+                    if self.custom.is_some(){
+                        ui.label("PAL Custom");
+                        if ui.button("Use factory settings").clicked(){self.custom=None;self.editor=None;}
+                    }
+                });
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });
                 ui.separator();ui.label("Backend: CPU (isolated processing worker)");
-                if ui.button("Start correction").clicked(){self.start();}
+                if ui.add_enabled(self.editor.is_none(),egui::Button::new("Start correction")).clicked(){self.start();}
             });
             if ui.add_enabled(busy,egui::Button::new("Cancel")).clicked(){self.stop.store(true,Ordering::Relaxed);self.status="Cancellation requested…".into();}
             ui.separator();ui.label("Luma correction");ui.add(egui::ProgressBar::new(self.luma).show_percentage());
@@ -98,6 +111,14 @@ impl eframe::App for App{
             ui.separator();egui::ScrollArea::vertical().show(ui,|ui|{ui.monospace(&self.log);});
             if ui.button("Save log…").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("crosshatch.log").save_file(){if let Err(e)=std::fs::write(p,&self.log){self.status=format!("Save log: {e}");}}}
         });
+        if let Some(editor)=self.editor.as_mut(){
+            let action=editor.show(ctx);
+            match action{
+                crate::editor::Action::Keep=>{},
+                crate::editor::Action::Close=>self.editor=None,
+                crate::editor::Action::Apply(p)=>{self.custom=Some(p);self.pal_extreme=false;self.editor=None;},
+            }
+        }
     }
 }
 pub fn launch(input:Option<PathBuf>)->anyhow::Result<()>{

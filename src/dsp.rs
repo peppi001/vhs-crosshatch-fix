@@ -10,7 +10,7 @@ thread_local! {
     static FIELD_WORKER: Cell<bool> = const { Cell::new(false) };
     // These plans are used only by the fixed PAL geometries.
     static PAL_FFT_PLANNER: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
-    static PAL_NOTCH_MASKS: RefCell<HashMap<(usize,usize,u64,bool),Arc<Vec<f64>>>> = RefCell::new(HashMap::new());
+    static PAL_NOTCH_MASKS: RefCell<HashMap<(usize,usize,u64,Option<[u64;6]>),Arc<Vec<f64>>>> = RefCell::new(HashMap::new());
     static FFT_GAUSSIAN: Cell<bool> = const { Cell::new(false) };
     static GAUSSIAN_PLANS: RefCell<HashMap<(usize,u64),Arc<GaussianFftPlan>>> = RefCell::new(HashMap::new());
 }
@@ -678,17 +678,17 @@ fn fft2(a:&mut [C],s:Shape,inverse:bool){
         .for_each_init(||vec![C::default();col.get_inplace_scratch_len()],|scratch,r|col.process_with_scratch(r,scratch));
     a.copy_from_slice(&transpose(&t,s.transpose()));
 }
-fn pal_notch_mask(p:Shape,fs:f64,detail:bool)->Arc<Vec<f64>>{
+fn pal_notch_mask(p:Shape,fs:f64,detail:Option<&crate::PalSettings>)->Arc<Vec<f64>>{
     PAL_NOTCH_MASKS.with(|cache|{
-        let key=(p.h,p.w,fs.to_bits(),detail);
+        let key=(p.h,p.w,fs.to_bits(),detail.map(crate::PalSettings::mask_key));
         let mut cache=cache.borrow_mut();
         if let Some(mask)=cache.get(&key){return mask.clone()}
         let mask:Vec<f64>=(0..p.len()).map(|i|{
             let y=i/p.w;let x=i%p.w;
             let fy=y.min(p.h-y) as f64/p.h as f64;
             let fx=x.min(p.w-x) as f64*fs/p.w as f64;
-            if detail {
-                return 0.99*(-0.5*(((fx-1.254)/0.14).powi(4)+((fy-0.25)/0.035).powi(4))).exp();
+            if let Some(d)=detail {
+                return d.strength*(-0.5*(((fx-d.center_mhz)/d.horizontal_width_mhz).powi(d.order)+((fy-d.vertical_center)/d.vertical_width).powi(d.order))).exp();
             }
             let m1=(-0.5*((fx-1.26)/0.23).powi(2)-0.5*((fy-0.25)/0.075).powi(2)).exp();
             let m2=(-0.5*((fx-2.51)/0.24).powi(2)-0.5*((fy-0.5)/0.18).powi(2)).exp();
@@ -708,7 +708,7 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
         let x=index((i%p.w) as isize-96,s.w,Boundary::Mirror);C::new(a[y*s.w+x],0.0)
     }).collect();
     fft2(&mut v,p,false);
-    let mask=pal_notch_mask(p,fs,false);
+    let mask=pal_notch_mask(p,fs,None);
     v.par_iter_mut().with_min_len(parallel_min_len()).zip(mask.par_iter()).for_each(|(z,&weight)|*z*=weight);
     fft2(&mut v,p,true);
     (0..s.len()).into_par_iter().with_min_len(parallel_min_len()).map(|i|v[(i/s.w+24)*p.w+i%s.w+96].re/p.len() as f64).collect()
@@ -718,12 +718,12 @@ pub fn pal_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
 // then reconstruct each real row's Hermitian spectrum. This is equivalent
 // in exact arithmetic, but changes floating-point evaluation order.
 pub(crate) fn pal_notch_packed(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
-    pal_notch_packed_profile(a,s,fs,false)
+    pal_notch_packed_profile(a,s,fs,None)
 }
-pub(crate) fn pal_detail_notch(a:&[f64],s:Shape,fs:f64)->Vec<f64>{
-    pal_notch_packed_profile(a,s,fs,true)
+pub(crate) fn pal_detail_notch(a:&[f64],s:Shape,fs:f64,settings:&crate::PalSettings)->Vec<f64>{
+    pal_notch_packed_profile(a,s,fs,Some(settings))
 }
-fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:bool)->Vec<f64>{
+fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::PalSettings>)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
     let half=p.w/2+1;

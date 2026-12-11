@@ -57,12 +57,12 @@ impl Reporter {
         let elapsed = now.saturating_duration_since(self.last);
         let due = elapsed >= Duration::from_secs(5);
         match p {
-            Progress::Started { geometry, fields, pal_extreme } => {
+            Progress::Started { geometry, fields, pal_extreme, pal_custom } => {
                 self.pal_extreme=*pal_extreme;
                 self.system = Some(geometry.system);
                 self.last = now;
                 self.last_done = 0;
-                let label=match geometry.system {System::PAL if *pal_extreme=>"PAL Extreme",System::PAL=>"PAL Detail",System::NTSC=>"NTSC"};
+                let label=match geometry.system {System::PAL if *pal_extreme=>"PAL Extreme",System::PAL if *pal_custom=>"PAL Custom",System::PAL=>"PAL Detail",System::NTSC=>"NTSC"};
                 Some(format!("Profile: {} | {}x{} | {} fields | Backend: CPU (Rust)",
                     label, geometry.width, geometry.height, fields))
             }

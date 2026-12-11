@@ -4,6 +4,8 @@ mod dsp;
 mod ntsc;
 mod pal;
 pub mod tbc;
+mod settings;
+pub use settings::PalSettings;
 use dsp::Shape;
 use serde::Deserialize;
 
@@ -46,16 +48,23 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
     if r<top||r>=bottom||x<g.x0||x>=g.x1||!valid_row(m,r){0.0}
     else {((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)}
 }
-pub struct Corrector {geometry:Geometry,pal_extreme:bool}
+pub struct Corrector {geometry:Geometry,pal_extreme:bool,pal_settings:Option<PalSettings>}
 pub enum Prepared {Ntsc(Vec<u16>),PalDetail(Vec<u16>),Pal(pal::Prepared)}
 impl Corrector {
     pub fn new(geometry:Geometry)->anyhow::Result<Self>{
         Self::with_pal_extreme(geometry,false)
     }
     pub fn with_pal_extreme(geometry:Geometry,pal_extreme:bool)->anyhow::Result<Self>{
+        Self::with_settings(geometry,pal_extreme,None)
+    }
+    pub fn with_settings(geometry:Geometry,pal_extreme:bool,pal_settings:Option<PalSettings>)->anyhow::Result<Self>{
         geometry.validate()?;
         anyhow::ensure!(!pal_extreme||geometry.system==System::PAL,"--pal-extreme requires PAL input");
-        Ok(Self{geometry,pal_extreme})
+        if let Some(p)=pal_settings{
+            anyhow::ensure!(geometry.system==System::PAL&&!pal_extreme,"Custom PAL settings require PAL Detail input");
+            p.validate()?;
+        }
+        Ok(Self{geometry,pal_extreme,pal_settings})
     }
     pub fn geometry(&self)->&Geometry{&self.geometry}
     pub fn pal_extreme(&self)->bool{self.pal_extreme}
@@ -71,7 +80,7 @@ impl Corrector {
                 (Prepared::Ntsc(out),times)
             },
             System::PAL if !self.pal_extreme=>{
-                let (out,times)=pal::correct_detail(y,c,meta,&self.geometry);
+                let (out,times)=pal::correct_detail(y,c,meta,&self.geometry,&self.pal_settings.unwrap_or_default());
                 (Prepared::PalDetail(out),times)
             },
             System::PAL=>(Prepared::Pal(pal::prepare(y,c,meta,&self.geometry)),[0.0;3])
