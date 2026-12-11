@@ -5,16 +5,17 @@ use crate::editor::Editor;
 use crate::{report,worker::{self,Update}};
 enum Event{Progress(worker::Event),Finished(Result<PathBuf,String>)}
 struct App {
-    input:String,output:String,profile:String,pal_input:bool,pal_extreme:bool,custom:Option<PalSettings>,editor:Option<Editor>,
+    input:String,selected_input:Option<PathBuf>,output:String,profile:String,pal_input:bool,pal_extreme:bool,custom:Option<PalSettings>,editor:Option<Editor>,
     status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,custom:None,editor:None,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),selected_input:None,output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,custom:None,editor:None,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
+        self.selected_input=Some(p.clone());
         self.input=p.to_string_lossy().into_owned();self.output=tbc::default_output(&p).to_string_lossy().into_owned();
         self.pal_input=false;
         self.custom=None;self.editor=None;
@@ -81,7 +82,7 @@ impl eframe::App for App{
             ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal(|ui|{
                     ui.label("Input Y TBC");let response=ui.text_edit_singleline(&mut self.input);
-                    if response.lost_focus()&&!self.input.trim().is_empty(){let p=PathBuf::from(self.input.trim());self.select(p);}
+                    if response.lost_focus()&&!self.input.trim().is_empty(){let p=PathBuf::from(self.input.trim());if self.selected_input.as_ref()!=Some(&p){self.select(p);}}
                     if ui.button("Browse…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).pick_file(){self.select(p);}}
                 });
                 ui.label(&self.profile);

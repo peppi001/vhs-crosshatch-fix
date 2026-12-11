@@ -69,7 +69,8 @@ impl Editor {
             let is_pal=self.source.geometry().system==System::PAL;
             ui.label("Real TBC luma preview • single field • nearest-neighbor pixels");
             if is_pal{
-                ui.checkbox(&mut self.request.extreme,"Preview PAL Extreme (factory)");
+                ui.checkbox(&mut self.request.extreme,"Preview PAL Extreme (factory)")
+                    .on_hover_text("Preview only. Select PAL Extreme in the main window for full processing.");
             }
             ui.horizontal(|ui|{
                 if ui.button("Previous").clicked(){self.request.field=self.request.field.saturating_sub(1);}

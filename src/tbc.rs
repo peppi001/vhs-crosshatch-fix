@@ -463,7 +463,7 @@ mod queued_writer_tests{
 #[cfg(test)]
 mod streaming_tests{
     use super::*;
-    fn exercise(system:System,pal_extreme:bool){
+    fn exercise(system:System,pal_extreme:bool,pal_settings:Option<PalSettings>){
         let dir=tempfile::tempdir().unwrap();
         let input=dir.path().join("input.tbc");
         let chroma=companion(&input);
@@ -497,7 +497,7 @@ mod streaming_tests{
         let mut reference=None;
         for workers in [1,3]{
             let out=dir.path().join(format!("out-{workers}.tbc"));
-            let job=production_job_with_profile(input.clone(),Some(out.clone()),pal_extreme).unwrap();
+            let job=production_job_with_settings(input.clone(),Some(out.clone()),pal_extreme,pal_settings).unwrap();
             let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
             let mut seen=0usize;
             let result=pool.install(||run(&job,&stop,|p|{
@@ -510,10 +510,11 @@ mod streaming_tests{
             let actual=fs::read(&out).unwrap();
             assert_eq!(actual.len(),y_bytes.len());
             let preview=PreviewSource::open(input.clone()).unwrap();
-            let p=preview.render(3,pal_extreme,None).unwrap();
+            // Field 2 has valid same-parity temporal neighbors; field 3 is a duplicate.
+            let p=preview.render(2,pal_extreme,pal_settings).unwrap();
             let (top,bottom)=g.bounds();
             let mut expected=Vec::new();
-            for r in top..bottom{for x in g.x0..g.x1{let i=(3*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
+            for r in top..bottom{for x in g.x0..g.x1{let i=(2*g.samples()+r*g.width+x)*2;expected.push(u16::from_le_bytes([actual[i],actual[i+1]]));}}
             assert_eq!(p.corrected,expected);
             if let Some(expected)=&reference{assert_eq!(&actual,expected);}
             else{reference=Some(actual);}
@@ -529,9 +530,11 @@ mod streaming_tests{
         assert!(!append(&cancelled_output,".json").exists());
     }
     #[test]
-    fn pal_streaming_order_and_companions(){exercise(System::PAL,false);}
+    fn pal_streaming_order_and_companions(){exercise(System::PAL,false,None);}
     #[test]
-    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true);}
+    fn pal_extreme_streaming_order_and_companions(){exercise(System::PAL,true,None);}
     #[test]
-    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false);}
+    fn custom_pal_preview_matches_full_job(){exercise(System::PAL,false,Some(PalSettings{strength:0.6,center_mhz:0.627,..Default::default()}));}
+    #[test]
+    fn ntsc_streaming_order_and_companions(){exercise(System::NTSC,false,None);}
 }
