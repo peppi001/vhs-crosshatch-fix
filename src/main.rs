@@ -1,7 +1,7 @@
 use anyhow::{Result,bail};
 use clap::Parser;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use vhs_crosshatch_fix::{PalSettings,NoiseSettings,tbc::{self,Progress}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,tbc::{self,Progress}};
 #[cfg(feature="gui")] mod gui;
 #[cfg(feature="gui")] mod editor;
 mod report;
@@ -53,6 +53,9 @@ struct Cli{
     /// Load luma noise reduction settings from JSON.
     #[arg(long,requires="input",conflicts_with="noise_json")] noise_profile:Option<PathBuf>,
     #[arg(long,hide=true,requires="input")] noise_json:Option<String>,
+    /// Load phase-preserving chroma alignment / edge correction settings.
+    #[arg(long,requires="input",conflicts_with="chroma_json")] chroma_profile:Option<PathBuf>,
+    #[arg(long,hide=true,requires="input")] chroma_json:Option<String>,
 }
 fn run()->Result<()> {
     let a=Cli::parse();
@@ -74,12 +77,19 @@ fn run()->Result<()> {
         (None,None)=>NoiseSettings{enabled:a.noise_reduction,..Default::default()},
         _=>bail!("Invalid noise profile arguments"),
     };
+    job.chroma_adjust=match (a.chroma_profile,a.chroma_json){
+        (Some(path),None)=>ChromaSettings::from_json(&std::fs::read_to_string(path)?)?,
+        (None,Some(json)) if worker::requested()=>ChromaSettings::from_json(&json)?,
+        (None,None)=>ChromaSettings::default(),
+        _=>bail!("Invalid chroma profile arguments"),
+    };
     if worker::requested(){return worker::run(&job);}
     let stop=Arc::new(AtomicBool::new(false));let handler=stop.clone();
     ctrlc::set_handler(move||{handler.store(true,Ordering::Relaxed);})?;
     eprintln!("CPU worker threads: {}",rayon::current_num_threads());
     if let Some(p)=job.pal_settings{eprintln!("Custom PAL settings: {}",serde_json::to_string(&p)?);}
     if job.noise.active(){eprintln!("Luma DNR: {}",serde_json::to_string(&job.noise)?);}
+    if job.chroma_adjust.active(){eprintln!("Chroma adjustment: {}",serde_json::to_string(&job.chroma_adjust)?);}
     let mut reporter=report::Reporter::new();
     tbc::run(&job,&stop,|p|{
         if let Some(line)=reporter.observe(&p){

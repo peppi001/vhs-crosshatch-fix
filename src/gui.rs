@@ -1,24 +1,24 @@
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
-use vhs_crosshatch_fix::{tbc,System,PalSettings,NoiseSettings};
+use vhs_crosshatch_fix::{tbc,System,PalSettings,NoiseSettings,ChromaSettings};
 use crate::editor::Editor;
 use crate::{report,worker::{self,Update}};
 enum Event{Progress(worker::Event),Finished(Result<PathBuf,String>)}
 struct App {
-    input:String,selected_input:Option<PathBuf>,output:String,profile:String,pal_input:bool,pal_extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,editor:Option<Editor>,
+    input:String,selected_input:Option<PathBuf>,output:String,profile:String,pal_input:bool,pal_extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings,editor:Option<Editor>,
     status:String,luma:f32,chroma:f32,log:String,luma_summary:String,
     worker:Option<mpsc::Receiver<Event>>,stop:Arc<AtomicBool>,
 }
 impl App {
     fn new(input:Option<PathBuf>)->Self{
-        let mut a=Self{input:String::new(),selected_input:None,output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,custom:None,noise:NoiseSettings::default(),editor:None,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
+        let mut a=Self{input:String::new(),selected_input:None,output:String::new(),profile:String::new(),pal_input:false,pal_extreme:false,custom:None,noise:NoiseSettings::default(),chroma_adjust:ChromaSettings::default(),editor:None,status:"Ready".into(),luma:0.0,chroma:0.0,log:String::new(),luma_summary:String::new(),worker:None,stop:Arc::new(AtomicBool::new(false))};
         if let Some(p)=input{a.select(p);}a
     }
     fn select(&mut self,p:PathBuf){
         self.selected_input=Some(p.clone());
         self.input=p.to_string_lossy().into_owned();self.output=tbc::default_output(&p).to_string_lossy().into_owned();
         self.pal_input=false;
-        self.custom=None;self.noise=NoiseSettings::default();self.editor=None;
+        self.custom=None;self.noise=NoiseSettings::default();self.chroma_adjust=ChromaSettings::default();self.editor=None;
         self.profile=match tbc::inspect(&p){Ok((g,n))=>{self.pal_input=g.system==System::PAL;format!("{:?} | {} × {} | {} fields",g.system,g.width,g.height,n)},Err(e)=>format!("Metadata: {e:#}")};
         if !self.pal_input{self.pal_extreme=false;}
     }
@@ -30,6 +30,7 @@ impl App {
             Ok(job)=>job,Err(e)=>{self.status=format!("{e:#}");return;}
         };
         job.noise=self.noise;
+        job.chroma_adjust=self.chroma_adjust;
         let (tx,rx)=mpsc::channel();self.worker=Some(rx);self.luma=0.0;self.chroma=0.0;self.status="Starting CPU correction…".into();
         self.luma_summary.clear();
         self.log.clear();
@@ -91,7 +92,7 @@ impl eframe::App for App{
                     .on_hover_text("Use the original strong PAL correction. Unchecked: detail-preserving PAL default or custom settings.").changed(){self.custom=None;self.editor=None;}
                 ui.horizontal(|ui|{
                     if ui.add_enabled(!self.input.trim().is_empty()&&self.editor.is_none(),egui::Button::new("Filter Editor…")).clicked(){
-                        match Editor::open(PathBuf::from(self.input.trim()),self.pal_extreme,self.custom,self.noise){
+                        match Editor::open(PathBuf::from(self.input.trim()),self.pal_extreme,self.custom,self.noise,self.chroma_adjust){
                             Ok(e)=>self.editor=Some(e),Err(e)=>self.status=format!("{e:#}"),
                         }
                     }
@@ -101,6 +102,7 @@ impl eframe::App for App{
                     }
                 });
                 ui.checkbox(&mut self.noise.enabled,"Luma noise reduction").on_hover_text("Optional post-crosshatch denoising. Fine-tune in Filter Editor.");
+                ui.checkbox(&mut self.chroma_adjust.enabled,"Chroma adjustment").on_hover_text("Optional color alignment and edge correction. Fine-tune in Filter Editor.");
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });
@@ -110,7 +112,7 @@ impl eframe::App for App{
             if ui.add_enabled(busy,egui::Button::new("Cancel")).clicked(){self.stop.store(true,Ordering::Relaxed);self.status="Cancellation requested…".into();}
             ui.separator();ui.label("Luma correction");ui.add(egui::ProgressBar::new(self.luma).show_percentage());
             if !self.luma_summary.is_empty(){ui.label(&self.luma_summary);}
-            ui.label("Chroma copy");ui.add(egui::ProgressBar::new(self.chroma).show_percentage());ui.label(&self.status);
+            ui.label(if self.chroma_adjust.active(){"Chroma correction"}else{"Chroma copy"});ui.add(egui::ProgressBar::new(self.chroma).show_percentage());ui.label(&self.status);
             ui.separator();egui::ScrollArea::vertical().show(ui,|ui|{ui.monospace(&self.log);});
             if ui.button("Save log…").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("crosshatch.log").save_file(){if let Err(e)=std::fs::write(p,&self.log){self.status=format!("Save log: {e}");}}}
         });
@@ -119,7 +121,7 @@ impl eframe::App for App{
             match action{
                 crate::editor::Action::Keep=>{},
                 crate::editor::Action::Close=>self.editor=None,
-                crate::editor::Action::Apply(p,extreme,noise)=>{self.custom=p;self.pal_extreme=extreme;self.noise=noise;self.editor=None;},
+                crate::editor::Action::Apply(p,extreme,noise,chroma)=>{self.custom=p;self.pal_extreme=extreme;self.noise=noise;self.chroma_adjust=chroma;self.editor=None;},
             }
         }
     }

@@ -1,5 +1,5 @@
 //! TBC input/output adapter. The filter library does not depend on file paths.
-use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings,NoiseSettings};
+use crate::{Corrector,FieldMeta,Geometry,Prepared,System,PalSettings,NoiseSettings,ChromaSettings};
 use anyhow::{Context,Result,ensure};
 use serde::Deserialize;
 pub use crate::preview_color::ColorPreview;
@@ -14,7 +14,7 @@ struct Video {system:System,field_width:usize,field_height:usize,sample_rate:f64
 #[serde(rename_all="camelCase")]
 struct Metadata {video_parameters:Video,fields:Vec<FieldMeta>}
 #[derive(Clone,Debug)]
-pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>,pub noise:NoiseSettings}
+pub struct Job {pub input:PathBuf,pub output:Option<PathBuf>,pub pal_extreme:bool,pub pal_settings:Option<PalSettings>,pub noise:NoiseSettings,pub chroma_adjust:ChromaSettings}
 #[derive(Clone,Debug)]
 pub enum Progress {Started{geometry:Geometry,fields:usize,pal_extreme:bool,pal_custom:bool},Fields{done:usize,total:usize,fields_per_second:f64},LumaProfile{seconds:f64,write_seconds:f64,queue_wait_seconds:f64,drain_seconds:f64,timing:IoTiming},Chroma{done:u64,total:u64},ChromaProfile{bytes:u64,seconds:f64,method:String},Completed{output:PathBuf}}
 fn append(p:&Path,s:&str)->PathBuf{let mut name=p.as_os_str().to_os_string();name.push(s);PathBuf::from(name)}
@@ -50,7 +50,7 @@ pub fn production_job_with_profile(input:PathBuf,output:Option<PathBuf>,pal_extr
 pub fn production_job_with_settings(input:PathBuf,output:Option<PathBuf>,pal_extreme:bool,pal_settings:Option<PalSettings>)->Result<Job>{
     let (geometry,_)=inspect(&input)?;
     Corrector::with_settings(geometry,pal_extreme,pal_settings)?;
-    Ok(Job{input,output,pal_extreme,pal_settings,noise:NoiseSettings::default()})
+    Ok(Job{input,output,pal_extreme,pal_settings,noise:NoiseSettings::default(),chroma_adjust:ChromaSettings::default()})
 }
 /// Random-access preview using the exact production corrector and neighbor selection.
 pub struct PreviewSource {input:PathBuf,chroma:PathBuf,geometry:Geometry,fields:Vec<FieldMeta>,levels:Levels}
@@ -69,10 +69,14 @@ impl PreviewSource {
         self.render_with_noise(index,pal_extreme,pal_settings,NoiseSettings::default())
     }
     pub fn render_with_noise(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings)->Result<Preview>{
+        self.render_with_adjustments(index,pal_extreme,pal_settings,noise,ChromaSettings::default())
+    }
+    pub fn render_with_adjustments(&self,index:usize,pal_extreme:bool,pal_settings:Option<PalSettings>,noise:NoiseSettings,chroma_adjust:ChromaSettings)->Result<Preview>{
+        chroma_adjust.validate()?;
         ensure!(index<self.fields.len(),"Field index out of range");
         noise.validate()?;
         let engine=Corrector::with_settings(self.geometry.clone(),pal_extreme,pal_settings)?;
-        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings,noise};
+        let job=Job{input:self.input.clone(),output:None,pal_extreme,pal_settings,noise,chroma_adjust};
         let stop=AtomicBool::new(false);
         let read=|i|{
             let mut reader=BatchReader::new(&job,&self.chroma,self.geometry.samples(),i)?;
@@ -107,7 +111,15 @@ impl PreviewSource {
         let crop=|samples:&[u16]|->Vec<u16>{(top..bottom).flat_map(|r|samples[r*g.width+g.x0..r*g.width+g.x1].iter().copied()).collect()};
         let original=crop(&y);
         let corrected=crop(&corrected);
-        let color=crate::preview_color::decode(g,self.levels,&c,&original,&corrected);
+        let mut color=crate::preview_color::decode(g,self.levels,&c,&original,&corrected);
+        if chroma_adjust.active(){
+            let adjusted=crate::chroma_adjust::correct(&c,&self.fields[index],g,chroma_adjust);
+            let adjusted_color=crate::preview_color::decode(g,self.levels,&adjusted,&original,&corrected);
+            color=match (color,adjusted_color){
+                (Some(mut a),Some(b))=>{a.corrected_rgb=b.corrected_rgb;Some(a)},
+                _=>None,
+            };
+        }
         Ok(Preview{width:g.x1-g.x0,height:bottom-top,original,corrected,color,black:self.levels.black,white:self.levels.white})
     }
 }
@@ -411,6 +423,7 @@ fn write_luma_queue<W:Write>(writer:W,rx:mpsc::Receiver<Vec<u16>>,stop:&AtomicBo
 pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<PathBuf>{
     cancelled(stop)?;
     job.noise.validate()?;
+    job.chroma_adjust.validate()?;
     ensure!(job.input.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tbc")),"Select a luma .tbc file");
     let chroma=companion(&job.input);
     let meta=append(&job.input,".json");
@@ -465,9 +478,30 @@ pub fn run(job:&Job,stop:&AtomicBool,mut progress:impl FnMut(Progress))->Result<
     cancelled(stop)?;
     let copy_started=Instant::now();
     progress(Progress::Chroma{done:0,total:expected});
-    let (c_stage,method)=crate::chroma_copy::copy_chroma(&chroma,c_stage,expected,stop,|done|{
-        progress(Progress::Chroma{done,total:expected});
-    })?;
+    let (c_stage,method)=if job.chroma_adjust.active(){
+        let mut stage=c_stage;
+        {
+            let mut reader=BufReader::with_capacity(8*1024*1024,File::open(&chroma)?);
+            let mut writer=BufWriter::with_capacity(8*1024*1024,stage.as_file_mut());
+            let mut bytes=vec![0u8;n*2];
+            for (i,m) in fields.iter().enumerate(){
+                cancelled(stop)?;
+                reader.read_exact(&mut bytes).context("Read chroma field")?;
+                let src:Vec<u16>=bytes.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])).collect();
+                let dst=crate::chroma_adjust::correct(&src,m,&geometry,job.chroma_adjust);
+                for (b,v) in bytes.chunks_exact_mut(2).zip(dst){b.copy_from_slice(&v.to_le_bytes());}
+                writer.write_all(&bytes).context("Write corrected chroma field")?;
+                progress(Progress::Chroma{done:(i+1) as u64*n as u64*2,total:expected});
+            }
+            writer.flush()?;
+        }
+        stage.as_file().sync_all()?;
+        (stage,"Phase-preserving chroma correction".to_string())
+    }else{
+        crate::chroma_copy::copy_chroma(&chroma,c_stage,expected,stop,|done|{
+            progress(Progress::Chroma{done,total:expected});
+        })?
+    };
     progress(Progress::ChromaProfile{bytes:expected,seconds:copy_started.elapsed().as_secs_f64(),method});
     std::io::copy(&mut File::open(&meta)?,j_stage.as_file_mut())?;
     for p in [&y_stage,&j_stage]{p.as_file().sync_all()?;}

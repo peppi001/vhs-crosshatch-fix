@@ -1,12 +1,12 @@
 //! Experimental asynchronous luma preview and PAL notch editor.
 use eframe::egui;
 use std::{path::PathBuf,sync::{Arc,mpsc}};
-use vhs_crosshatch_fix::{PalSettings,NoiseSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
+use vhs_crosshatch_fix::{PalSettings,NoiseSettings,ChromaSettings,PAL_HARMONICS,System,tbc::{Preview,PreviewSource}};
 #[derive(Clone,Copy,PartialEq)]
-struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings}
+struct Request {field:usize,settings:Option<PalSettings>,extreme:bool,noise:NoiseSettings,chroma:ChromaSettings}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum View {Original,Corrected,Split,Difference,SideBySide}
-pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings)}
+pub enum Action {Keep,Close,Apply(Option<PalSettings>,bool,NoiseSettings,ChromaSettings)}
 pub struct Editor {
     source:Arc<PreviewSource>,request:Request,settings:PalSettings,
     pending:Option<mpsc::Receiver<(Request,Result<Preview,String>)>>,
@@ -14,10 +14,10 @@ pub struct Editor {
     view:View,split:f32,zoom:f32,preview_height:f32,show_color:bool,status:String,
 }
 impl Editor {
-    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings)->anyhow::Result<Self>{
+    pub fn open(path:PathBuf,extreme:bool,custom:Option<PalSettings>,noise:NoiseSettings,chroma:ChromaSettings)->anyhow::Result<Self>{
         let source=Arc::new(PreviewSource::open(path)?);
         let settings=custom.unwrap_or_default();
-        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise};
+        let request=Request{field:0,settings:if source.geometry().system==System::PAL&&!extreme{Some(settings)}else{None},extreme,noise,chroma};
         Ok(Self{source,request,settings,pending:None,shown:None,preview:None,textures:None,color_textures:None,view:View::Split,split:0.5,zoom:1.0,preview_height:520.0,show_color:true,status:String::new()})
     }
     fn editable(&self)->bool{self.source.geometry().system==System::PAL&&!self.request.extreme}
@@ -61,7 +61,7 @@ impl Editor {
             let (tx,rx)=mpsc::channel();
             self.pending=Some(rx);self.status="Calculating preview…".into();
             std::thread::spawn(move||{
-                let result=source.render_with_noise(request.field,request.extreme,request.settings,request.noise).map_err(|e|format!("{e:#}"));
+                let result=source.render_with_adjustments(request.field,request.extreme,request.settings,request.noise,request.chroma).map_err(|e|format!("{e:#}"));
                 let _=tx.send((request,result));ctx.request_repaint();
             });
         }
@@ -264,8 +264,33 @@ impl Editor {
                     }
                 }}
             });
+            ui.separator();
+            ui.heading("Chroma alignment / edge correction");
+            ui.checkbox(&mut self.request.chroma.enabled,"Enable chroma adjustment");
+            ui.add_enabled_ui(self.request.chroma.enabled,|ui|{
+                ui.add(egui::Slider::new(&mut self.request.chroma.horizontal_shift,-64.0..=64.0).step_by(0.25).fixed_decimals(2).text("Horizontal shift (samples)"))
+                    .on_hover_text("Negative moves color left; positive moves it right. Carrier phase is preserved.");
+                let delay=self.request.chroma.horizontal_shift*1e6/self.source.geometry().sample_rate;
+                ui.label(format!("Shift: {delay:+.3} us"));
+                ui.add(egui::Slider::new(&mut self.request.chroma.edge_strength,0.0..=1.0).fixed_decimals(2).text("Color edge strength"))
+                    .on_hover_text("Experimental bounded chroma edge enhancement. Does not remove a separate delayed echo.");
+                ui.add(egui::Slider::new(&mut self.request.chroma.edge_radius_us,0.2..=2.0).fixed_decimals(2).text("Edge radius (us)"));
+            });
+            ui.horizontal(|ui|{
+                if ui.button("Reset chroma").clicked(){self.request.chroma=ChromaSettings::default();}
+                if ui.button("Load chroma JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                    match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|s|ChromaSettings::from_json(&s)){
+                        Ok(p)=>self.request.chroma=p,Err(e)=>self.status=format!("Chroma profile: {e:#}"),
+                    }
+                }}
+                if ui.button("Save chroma JSON…").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("chroma-profile.json").save_file(){
+                    match serde_json::to_string_pretty(&self.request.chroma).map_err(anyhow::Error::from).and_then(|s|std::fs::write(path,s).map_err(anyhow::Error::from)){
+                        Ok(())=>self.status="Chroma profile saved".into(),Err(e)=>self.status=format!("Chroma profile: {e:#}"),
+                    }
+                }}
+            });
             if ui.add_enabled(self.pending.is_none()&&self.shown==Some(self.request)&&self.textures.is_some(),egui::Button::new("Apply settings to processing")).clicked(){
-                action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise);
+                action=Action::Apply(self.request.settings,self.request.extreme,self.request.noise,self.request.chroma);
             }
         });
         if !open{return Action::Close}

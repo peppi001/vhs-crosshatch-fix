@@ -40,7 +40,7 @@ The corresponding output files are:
 - `recording_CrosshatchFix_chroma.tbc`
 - `recording_CrosshatchFix.tbc.json`
 
-Only the luma samples are corrected. Chroma and JSON metadata are copied unchanged. Existing files are not overwritten. Processing can be cancelled.
+By default only luma samples are corrected; chroma and JSON metadata are copied unchanged. Optional chroma adjustment modifies the output chroma samples only when explicitly enabled. Existing files are not overwritten. Processing can be cancelled.
 
 The GUI runs the same executable as an isolated, console-free processing worker and communicates through pipes. Both interfaces access input and output files directly, including network paths, and report the same processing, input/output and filter timing diagnostics. The GUI retains the final luma throughput and supports saving the full diagnostic log.
 
@@ -53,6 +53,10 @@ Open **Filter Editor** after selecting a TBC input. Navigate individual fields, 
 ## Optional luma noise reduction
 
 Enable Luma noise reduction in the GUI or Filter Editor. The default is off. Motion-adaptive temporal filtering uses up to 3, 5, 7 or 9 same-parity crosshatch-corrected fields; scene changes and local motion suppress averaging. Optional small edge-aware spatial filtering and automatic noise estimation are available. The editor and full job share the same implementation. Chroma and JSON remain unchanged. Save/load a separate DNR JSON profile. CLI: `--noise-reduction` (defaults) or `--noise-profile noise-profile.json` (custom), optionally alongside `--profile` or `--pal-extreme`. This experimental DNR uses no motion compensation, and should be checked on moving detail before long runs.
+
+## Optional chroma alignment and edge correction
+
+Enable Chroma adjustment in the Filter Editor and use the color comparison view. Horizontal shift moves the chroma image relative to luma, with negative values moving color left. The adjustment interpolates samples with the same carrier phase to preserve hue. Optional bounded edge enhancement can reduce soft color transitions but is not a delayed-echo canceller. Both controls default to zero and the stage defaults to off. Original and corrected previews use their respective chroma signals. The same correction writes the output chroma TBC, preserving burst, blanking and protected rows. Save a separate JSON profile and use `--chroma-profile chroma-profile.json` for CLI processing.
 
 ## Processing
 

@@ -82,7 +82,7 @@ impl Reporter {
                     100.0 * *done as f64 / (*total).max(1) as f64))
             }
             Progress::ChromaProfile { bytes, seconds, method } => Some(format!(
-                "Chroma copy: {method} | {bytes} bytes | {seconds:.3} s (including flush) | {:.2} MiB/s",
+                "Chroma: {method} | {bytes} bytes | {seconds:.3} s (including flush) | {:.2} MiB/s",
                 *bytes as f64 / (1024.0 * 1024.0) / seconds.max(0.001))),
             Progress::Completed { output } => Some(format!("Completed: {}", output.display())),
             _ => None,
