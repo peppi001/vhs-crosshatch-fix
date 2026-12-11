@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:rfd", "dep:owned_ttf_parser"]
+gui = ["dep:eframe", "dep:rfd", "dep:owned_ttf_parser", "dep:ab_glyph"]
 
 [dependencies]
 rustfft = "6.2"
@@ -25,9 +25,9 @@ ctrlc = "3.4"
 tempfile = "3"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
-# ab_glyph 0.2.32 accesses a field made private in owned_ttf_parser 0.25.2.
-# Retain the compatible version used by the successful v0.2.1 development builds.
-owned_ttf_parser = { version = "=0.25.1", optional = true }
+# Keep the compatible font stack together; earlier owned_ttf_parser releases were yanked.
+owned_ttf_parser = { version = "=0.25.3", optional = true }
+ab_glyph = { version = "=0.2.33", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
