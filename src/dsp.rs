@@ -678,7 +678,7 @@ fn fft2(a:&mut [C],s:Shape,inverse:bool){
         .for_each_init(||vec![C::default();col.get_inplace_scratch_len()],|scratch,r|col.process_with_scratch(r,scratch));
     a.copy_from_slice(&transpose(&t,s.transpose()));
 }
-fn pal_notch_mask(p:Shape,fs:f64,detail:bool)->Arc<Vec<f64>>{
+pub(super) fn pal_notch_mask(p:Shape,fs:f64,detail:bool)->Arc<Vec<f64>>{
     PAL_NOTCH_MASKS.with(|cache|{
         let key=(p.h,p.w,fs.to_bits(),detail);
         let mut cache=cache.borrow_mut();

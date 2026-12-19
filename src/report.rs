@@ -19,7 +19,7 @@ fn profile(system: Option<System>, pal_extreme:bool, seconds: f64, write_seconds
     if timing.fields > 0 {
         let (label, names, values): (&str, &[&str], &[f64]) = match system {
             Some(System::PAL) if !pal_extreme => ("PAL Detail", &["Chroma analysis", "Targeted notch", "Final correction"], &timing.stage_seconds),
-            Some(System::PAL) => ("PAL Extreme", &["Notch", "Shared analysis", "Unified spatial",
+            Some(System::PAL) => ("PAL Extreme", &["Notch", "Hilbert analysis", "Fixed and adaptive spatial",
                 "Temporal preparation", "Temporal finish"], &timing.pal_stage_seconds),
             Some(System::NTSC) => ("NTSC", &["Chroma analysis", "Interference analysis",
                 "Final correction"], &timing.stage_seconds),

@@ -1,0 +1,357 @@
+//! PAL Extreme path with f32 spectra and field history.
+use super::{valid_row,FieldMeta,Geometry};
+use super::dsp32::*;
+
+use num_complex::Complex32 as C;
+type Real=f32;
+use rayon::prelude::*;
+use std::time::Instant;
+#[inline]
+fn magnitude(v:C)->Real{v.norm_sqr().sqrt()}
+const FS:f64=17.734375;
+const R:Boundary=Boundary::Reflect;
+const N:Boundary=Boundary::Nearest;
+// PAL geometry is fixed by Corrector::new. Cache the spatial taper,
+// preserving vertical-then-horizontal FIR arithmetic.
+fn spatial_taper(g:&Geometry)->&'static [Real]{
+    static TAPER:std::sync::OnceLock<Vec<Real>>=std::sync::OnceLock::new();
+    TAPER.get_or_init(||field_worker(||{
+        let s=g.shape();
+        let mask:Vec<Real>=(0..s.len()).map(|i|if (22..285).contains(&(i/s.w))&&(g.x0..g.x1).contains(&(i%s.w)){1.0}else{0.0}).collect();
+        blur(&mask,s,1.2,3.0,N)
+    })).as_slice()
+}
+// Compute the original geometric gate once per column and validity once
+// per row. The multiplication order is identical to the scalar reference.
+fn weights_rows(mut out:Vec<Real>,ch:&[Real],amp:&[Real],m:&FieldMeta,g:&Geometry,ct:Real,cs:Real,at:Real,as_:Real)->Vec<Real>{
+    let s=g.shape();
+    let (top,bottom)=g.bounds();
+    let taper:Vec<Real>=(g.x0..g.x1).map(|x|
+        ((x-g.x0) as Real/12.0).min(1.0)*((g.x1-x) as Real/12.0).min(1.0)
+    ).collect();
+    out.resize(s.len(),0.0);out.fill(0.0);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate()
+        .skip(top).take(bottom-top).for_each(|(r,dst)|{
+            if !valid_row(m,r){return}
+            let start=r*s.w+g.x0;
+            let end=r*s.w+g.x1;
+            for (((v,&c),&a),&t) in dst[g.x0..g.x1].iter_mut().zip(&ch[start..end]).zip(&amp[start..end]).zip(&taper){
+                *v=t*((c-ct)/cs).clamp(0.0,1.0)*((a-at)/as_).clamp(0.0,1.0);
+            }
+        });
+    out
+}
+fn gradient_rows(mut out:Vec<Real>,lo:&[Real],s:Shape)->Vec<Real>{
+    out.resize(s.len(),0.0);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().for_each(|(r,dst)|{
+        let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
+        let row=&lo[r*s.w..(r+1)*s.w];
+        let top=&lo[t*s.w..(t+1)*s.w];
+        let bottom=&lo[b*s.w..(b+1)*s.w];
+        let dy=(b-t) as Real;
+        for (x,v) in dst.iter_mut().enumerate(){
+            let l=x.saturating_sub(1);let h=(x+1).min(s.w-1);
+            *v=((row[h]-row[l])/(h-l) as Real).abs()+0.55*((bottom[x]-top[x])/dy).abs();
+        }
+    });
+    out
+}
+#[cfg_attr(test,derive(Clone))]
+pub struct Prepared {
+    z:Vec<u16>, spatial:Vec<Real>, temporal:Temporal,
+    pub(crate) stage_seconds:[f64;4],
+}
+#[cfg_attr(test,derive(Clone))]
+#[derive(Default)]
+struct Temporal {lo:Vec<Real>,ch:Vec<Real>,g:Vec<Real>,valid:Vec<Real>,edge:Vec<Real>,es:[Vec<C>;2]}
+
+// V2 measures the analytic chroma amplitude on the cropped field.
+fn hilbert_gate(c:&[u16],g:&Geometry,crop:Shape)->Vec<Real>{
+    static FFT:std::sync::OnceLock<(std::sync::Arc<dyn rustfft::Fft<Real>>,std::sync::Arc<dyn rustfft::Fft<Real>>)>=std::sync::OnceLock::new();
+    debug_assert_eq!(crop.w,922);
+    let (f,inv)=FFT.get_or_init(||{
+        let mut planner=rustfft::FftPlanner::<Real>::new();
+        (planner.plan_fft_forward(crop.w),planner.plan_fft_inverse(crop.w))
+    });
+    let mut a=vec![0.0;crop.len()];
+    a.par_chunks_mut(crop.w).with_min_len(parallel_min_len().max(6)).enumerate().for_each_init(
+        ||(vec![C::default();crop.w],vec![C::default();f.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())]),
+        |(row,tmp),(r,dst)|{
+            let start=(r+24)*g.width+g.x0;
+            for (v,&x) in row.iter_mut().zip(&c[start..start+crop.w]){*v=C::new(x as Real-32767.0,0.0);}
+            f.process_with_scratch(row,tmp);
+            for z in &mut row[1..crop.w/2]{*z*=2.0;}
+            row[crop.w/2+1..].fill(C::default());
+            inv.process_with_scratch(row,tmp);
+            for (v,&z) in dst.iter_mut().zip(row.iter()){*v=magnitude(z)/crop.w as Real;}
+        });
+    blur(&a,crop,1.2,9.0,R)
+}
+
+// V3 uses the rounded V2 output and its own nearest-boundary chroma gate.
+fn fixed_pass(base:&[Real],c:&[u16],g:&Geometry,out:&mut Vec<u16>,modulated:&mut Vec<C>,vertical:&mut Vec<C>){
+    let s=g.shape();
+    let carr=carrier(s.w,0.25);
+    modulated.resize(s.len(),C::default());
+    modulated.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(8)).zip(c.par_chunks(s.w)).for_each(|(dst,row)|{
+        for ((d,&v),&phase) in dst.iter_mut().zip(row).zip(&carr){*d=phase*(v as Real-32767.0);}
+    });
+    *vertical=vertical_nearest_one(modulated,s,std::mem::take(vertical));
+    let filter=ComplexRowFilter::new(s.w,10.0,N);
+    let taper=spatial_taper(g);
+    let bands=[(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)];
+    let fc=bands.map(|(f,_,_,_)|carrier(s.w,f/FS));
+    static PLAN:std::sync::OnceLock<MultiEnvelopePlan<3>>=std::sync::OnceLock::new();
+    let plan=PLAN.get_or_init(||MultiEnvelopePlan::new(s.w,bands.map(|(f,sigma,_,_)|(f/FS,sigma))));
+    // V2 has already rounded every sample to an unsigned 16-bit value.
+    out.resize(s.len(),0);
+    out.par_iter_mut().with_min_len(parallel_min_len().max(8192)).zip(base.par_iter()).for_each(|(d,&v)|*d=v as u16);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(6)).enumerate().skip(22).take(285-22).for_each_init(
+        ||(plan.scratch(),vec![C::default();s.w],vec![0.0;s.w],filter.scratch(),vec![0.0;s.w]),
+        |(scratch,e,corr,fs,gate),(r,dst)|{
+            let start=r*s.w;
+            let input=&base[start..start+s.w];
+            filter.apply(&vertical[start..start+s.w],e,fs);
+            for x in g.x0..g.x1{gate[x]=smooth((2.0*magnitude(e[x])-1500.0)/5500.0);}
+            if gate[g.x0..g.x1].iter().all(|&v|v==0.0){return}
+            plan.forward_row(input,scratch);
+            corr.fill(0.0);
+            for (lane,&(_,_,k,th)) in bands.iter().enumerate(){
+                plan.nearest_band(lane,input,e,g.x0,g.x1,scratch);
+                for x in g.x0..g.x1{
+                    let q=e[x]*2.0;
+                    corr[x]+=(q*fc[lane][x].conj()).re*gate[x]*((magnitude(q)-th)/(2.0*th)).clamp(0.0,1.0)*k;
+                }
+            }
+            for x in g.x0..g.x1{dst[x]=u16_round(input[x]-0.85*corr[x]*taper[start+x]);}
+        });
+}
+
+// Finite Gaussian filtering with reflected boundaries.
+ // Pack two real amplitude rows to avoid a separate complex transform
+ // for each real row; the vertical FIR retains its original tap order.
+fn analysis_blur_packed(mut out:Vec<Real>,tmp:&mut Vec<Real>,a:&[Real],s:Shape,sy:Real,sx:Real)->Vec<Real>{
+    *tmp=real_fir_into(a,s,sy,true,std::mem::take(tmp));
+    let a=&*tmp;
+    let filter=ComplexRowFilter::new_fft(s.w,sx,R);
+    out.resize(s.len(),0.0);
+    out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len().max(4)).zip(a.par_chunks(2*s.w))
+        .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),|(input,output,scratch),(dst,src)|{
+            let (a,b)=src.split_at(s.w);
+            for (x,v) in input.iter_mut().enumerate(){*v=C::new(a[x],b.get(x).copied().unwrap_or(0.0));}
+            filter.apply(input,output,scratch);
+            let (a,b)=dst.split_at_mut(s.w);
+            for (v,z) in a.iter_mut().zip(output.iter()){*v=z.re;}
+            for (v,z) in b.iter_mut().zip(output.iter()){*v=z.im;}
+        });
+    out
+}
+fn combined_temporal_envelopes([mut a,mut b]:[Vec<C>;2],input:&[Real],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
+    static PLAN:std::sync::OnceLock<CombinedTemporalPlan>=std::sync::OnceLock::new();
+    let plan=PLAN.get_or_init(||CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]));
+    a.resize(s.len(),C::default());b.resize(s.len(),C::default());
+    a.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
+        .for_each_init(||plan.scratch(),|scratch,(r,((a,b),row))|{
+            if r>=top&&r<bottom{
+                for dst in [&mut *a,&mut *b]{dst[..x0].fill(C::default());dst[x1..].fill(C::default());}
+                plan.apply(row,a,b,scratch);
+            }else{a.fill(C::default());b.fill(C::default());}
+        });
+    (a,b)
+}
+// V5 removes horizontal low frequencies before demodulating each input.
+// Keep each low-pass result in row scratch. The real FFT path uses
+// the same complex transform with zero imaginary input and discards im.
+fn highpass_rows<T:Send>(input:&[u16],s:Shape,cycles:f64,sigma:Real,out:&mut [T],convert:impl Fn(C)->T+Sync){
+    let low=ComplexRowFilter::new(s.w,18.0,R);
+    let band=ComplexRowFilter::new(s.w,sigma,R);
+    let carr=carrier(s.w,cycles);
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(6)).zip(input.par_chunks(s.w)).for_each_init(
+        ||(vec![C::default();s.w],vec![C::default();s.w],low.scratch(),band.scratch()),
+        |(a,b,ls,bs),(dst,row)|{
+            for (v,&x) in a.iter_mut().zip(row){*v=C::new(x as Real,0.0);}
+            low.apply(a,b,ls);
+            for ((v,l),&p) in a.iter_mut().zip(b.iter()).zip(&carr){*v=p*(v.re-l.re);}
+            band.apply(a,b,bs);
+            for (v,&x) in dst.iter_mut().zip(b.iter()){*v=convert(x*2.0);}
+        });
+}
+fn line_amplitude(a:&[C],s:Shape,out:&mut [Real]){
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(8)).enumerate().for_each(|(r,dst)|{
+        let f=(r+2)%s.h;
+        let b=(r+s.h-2)%s.h;
+        for (((v,&q),&next),&prev) in dst.iter_mut().zip(&a[r*s.w..]).zip(&a[f*s.w..]).zip(&a[b*s.w..]){
+            *v=magnitude((q*2.0-next-prev)*0.25);
+        }
+    });
+}
+// Scratch belongs to a single stream. Only retired history may be recycled.
+#[derive(Default)]
+pub(super) struct Workspace {
+    notch:NotchBuffers,
+    adaptive:super::pal::AdaptiveScratch,
+    fixed:Vec<u16>,modulated:Vec<C>,vertical:Vec<C>,amp:Vec<Real>,
+    raw:Vec<Real>,tmp:Vec<Real>,base:Vec<Real>,crop:Vec<Real>,pub(super) retired:Option<Prepared>,
+}
+pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->Prepared{
+    prepare_with_strength(y,c,m,g,1.0,1.0)
+}
+pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real)->Prepared{
+    prepare_reusing(&mut Workspace::default(),y,c,m,g,notch_strength,spatial_strength)
+}
+pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real)->Prepared{
+    use std::mem::take;
+    let (mut z,spare,old)=work.retired.take().map(|p|(p.z,p.spatial,p.temporal)).unwrap_or_default();
+    let s=g.shape();
+    let began=Instant::now();
+    let crop=Shape{h:286,w:g.x1-g.x0};
+    let analytic=hilbert_gate(c,g,crop);
+    let analysis_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let a=&mut work.crop;a.clear();
+    for r in 24..310{a.extend(y[r*s.w+g.x0..r*s.w+g.x1].iter().map(|&v|v as Real));}
+    let q=notch_reuse(a,crop,FS,false,true,&mut work.notch);
+    let base=&mut work.base;base.clear();base.extend(y.iter().map(|&v|v as Real));
+    let (top,bottom)=g.bounds();
+    for yy in 0..crop.h{
+        let r=yy+24;
+        for x in 0..crop.w{
+            let i=yy*crop.w+x;let dst=r*s.w+g.x0+x;
+            let fade=(yy.min(crop.h-1-yy) as Real/6.0).min(1.0)*(x.min(crop.w-1-x) as Real/12.0).min(1.0);
+            base[dst]=u16_round(a[i]-q[i]*smooth((analytic[i]-1000.0)/3000.0)*fade*notch_strength) as Real;
+        }
+    }
+    work.notch.output=q;
+    let notch_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    let mut spatial=spare;
+    spatial.resize(s.len(),0.0);
+    if spatial_strength==0.0 {
+        spatial.copy_from_slice(base);
+    }else{
+        let v=&mut work.fixed;
+        fixed_pass(base,c,g,v,&mut work.modulated,&mut work.vertical);
+        super::pal::adaptive_pass(y,c,v,m,g,&mut work.adaptive);
+        for ((dst,&b),&a) in spatial.iter_mut().zip(base.iter()).zip(v.iter()){
+            *dst=b+(a as Real-b)*spatial_strength;
+        }
+    }
+    let spatial_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    work.raw.resize(s.len(),0.0);
+    highpass_rows(c,s,0.25,6.0,&mut work.raw,magnitude);
+    let ch=analysis_blur_packed(old.ch,&mut work.tmp,&work.raw,s,1.2,5.0);
+    // V3 modulation is dead. Reuse its buffer for V5 without sharing
+    // either stage's chroma estimate or changing any filter weights.
+    work.modulated.resize(s.len(),C::default());
+    highpass_rows(y,s,1.254/FS,9.0,&mut work.modulated,|v|v);
+    line_amplitude(&work.modulated,s,&mut work.raw);
+    work.amp=analysis_blur_packed(take(&mut work.amp),&mut work.tmp,&work.raw,s,1.4,6.0);
+    let amp=&work.amp;
+    let detail_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
+    work.tmp=real_fir_into(&spatial,s,0.65,true,take(&mut work.tmp));
+    let lo=real_fir_into(&work.tmp,s,5.0,false,old.lo);
+    let weight=weights_rows(old.g,&ch,amp,m,g,4200.0,7000.0,1000.0,2200.0);
+
+    let valid=(0..s.h).map(|r|if valid_row(m,r){1.0}else{0.0}).collect();
+    let mut edge=old.edge;
+    if weight.iter().all(|&v|v==0.0){edge.resize(s.len(),1.0);edge.fill(1.0);}else{
+        work.raw=gradient_rows(take(&mut work.raw),&lo,s);
+        work.tmp=real_fir_into(&work.raw,s,1.0,true,take(&mut work.tmp));
+        edge=real_fir_into(&work.tmp,s,3.0,false,edge);
+        edge.par_iter_mut().with_min_len(parallel_min_len().max(4096)).for_each(|v|*v=1.0/(1.0+(*v/1900.0).powi(2)));
+    }
+    // These are estimates of the remaining temporal harmonics on the
+    // V4 spatial signal. Keep all neighboring active rows.
+    let (a,b)=combined_temporal_envelopes(old.es,&spatial,s,top,bottom,g.x0,g.x1);
+    let temporal_seconds=began.elapsed().as_secs_f64();
+    z.clear();z.extend_from_slice(y);
+    Prepared{z,spatial,temporal:Temporal{lo,ch,g:weight,valid,edge,es:[a,b]},
+        stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,detail_seconds+temporal_seconds]}
+}
+pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<Real>{
+    let t=&p.temporal;
+    let n=&n.temporal;
+    let s=g.shape();
+    let (top,bottom)=g.bounds();
+    let scale=if d==2{1450.0}else{1150.0};
+    pal_similarity_rows(&t.lo,&n.lo,&t.ch,&n.ch,&t.g,&n.g,s,top,bottom,g.x0,g.x1,scale)
+}
+// Use the symmetric similarity once per pair. Apply the neighbor mask and
+// distance in the original order, and accumulate in chronological order.
+// No directional weight image needs to be allocated.
+pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[Real])],g:&Geometry)->Vec<u16>{
+    finish_cached_with_strength(p,neighbors,g,1.0)
+}
+pub(super) fn finish_cached_with_strength(p:&Prepared,neighbors:&[(&Prepared,usize,&[Real])],g:&Geometry,temporal_strength:Real)->Vec<u16>{
+    let t=&p.temporal;
+    let s=g.shape();
+    assert!(neighbors.len()<=4);
+    let neighbors:Vec<_>=neighbors.iter().map(|(p,d,w)|(
+        &p.temporal,
+        if *d==2{1.0}else{0.65},*w
+    )).collect();
+    let refs=[carrier(s.w,1.881/FS),carrier(s.w,3.135/FS)];
+    let mut out=p.z.clone();
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().for_each(|(r,row)|{
+        for (x,v) in row.iter_mut().enumerate(){
+            let i=r*s.w+x;
+            // The fused pair estimator deliberately omits rows and samples
+            // outside both gates. A zero current gate implies exact identity.
+            if t.g[i]==0.0{*v=u16_round(p.spatial[i]);continue}
+            let mut weights=[0.0;4];
+            let mut sum=0.8;
+            for (k,(n,d,w)) in neighbors.iter().enumerate(){
+                weights[k]=w[i]*n.valid[r]*d;
+                sum+=weights[k];
+            }
+            let mut corr=0.0;
+            for b in 0..2{
+                let e=t.es[b][i];let mut num=e*0.8;
+                for (k,(n,_,_)) in neighbors.iter().enumerate(){num+=n.es[b][i]*weights[k];}
+                corr+=[0.83,0.95][b]*t.g[i]*t.edge[i]*((e-num/sum)*refs[b][x].conj()).re;
+            }
+            *v=u16_round(p.spatial[i]-corr*temporal_strength);
+        }
+    });
+    out
+}
+
+
+pub(super) fn finish(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry)->Vec<u16>{
+    finish_with_strength(p,neighbors,g,1.0)
+}
+pub(super) fn finish_with_strength(p:&Prepared,neighbors:&[(&Prepared,usize)],g:&Geometry,temporal_strength:Real)->Vec<u16>{
+    let weights:Vec<_>=neighbors.iter().map(|(n,d)|pair_similarity(p,n,*d,g)).collect();
+    let cached:Vec<_>=neighbors.iter().zip(&weights).map(|(&(n,d),w)|(n,d,w.as_slice())).collect();
+    finish_cached_with_strength(p,&cached,g,temporal_strength)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::dsp::with_fft_gaussian;
+    #[test]
+    fn protected_samples_and_cached_finish(){
+        let g=Geometry{system:crate::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let s=g.shape();
+        let y:Vec<u16>=(0..s.len()).map(|i|(30000.0+3500.0*(i as f64*0.45).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c:Vec<u16>=(0..s.len()).map(|i|[42767,32767,22767,32767][(i%s.w)%4]).collect();
+        let mut m=FieldMeta::default();m.dropouts.field_line.push(120);
+        with_fft_gaussian(true,||{
+            let p=prepare(&y,&c,&m,&g);
+            assert!(p.spatial.iter().all(|v|v.is_finite()));
+            for r in 118..122 {
+                assert_eq!(p.temporal.valid[r],0.0);
+                assert!(p.temporal.g[r*s.w..(r+1)*s.w].iter().all(|&x|x==0.0));
+            }
+            let sim=pair_similarity(&p,&p,2,&g);
+            let a=finish(&p,&[(&p,2)],&g);
+            let b=finish_cached(&p,&[(&p,2,&sim)],&g);
+            assert_eq!(a,b);
+            for i in 0..s.len(){if !(22..310).contains(&(i/s.w)) || !(g.x0..g.x1).contains(&(i%s.w)){assert_eq!(a[i],y[i]);}}
+            assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
+        });
+    }
+}

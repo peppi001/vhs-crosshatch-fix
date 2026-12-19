@@ -49,7 +49,7 @@ To specify a different output filename, use `--output` or the GUI output file se
 ## Processing
 
 - **PAL (default):** Detail-preserving, narrow two-dimensional notch at the fundamental interference frequency, with chroma-dependent weighting.
-- **PAL Extreme:** Stronger spatial and temporal correction with motion-aware weighting. Use only when needed; it can reduce fine picture detail.
+- **PAL Extreme:** Uses the same V5 processing stages as tape-decode-rs --crosshatch pal-extreme. Separate chroma gates, fixed and adaptive spatial correction, and motion-aware temporal filtering preserve detail around sharp edges. The adaptive stage uses double precision. No CUDA device is required.
 - **NTSC:** Phase-selective crosshatch correction in a single pass.
 
 Both formats use automatic CPU scheduling and bounded asynchronous input and output. No GPU runtime or Python installation is required.
@@ -67,7 +67,8 @@ Windows and Linux executable archives are built by GitHub Actions.
 
 ## Source layout
 
-- `src/pal.rs`: PAL correction.
+- `src/pal.rs`: PAL Detail and the adaptive stage of PAL Extreme.
+- `src/pal32.rs` and `src/dsp32.rs`: PAL Extreme filtering and single-precision DSP.
 - `src/ntsc.rs`: NTSC correction.
 - `src/dsp.rs`: Shared numerical operations.
 - `src/lib.rs`: Video geometry and correction interface.
