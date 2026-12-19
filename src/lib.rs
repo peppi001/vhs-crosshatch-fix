@@ -3,6 +3,8 @@ mod chroma_copy;
 mod dsp;
 mod ntsc;
 mod pal;
+mod pal32;
+mod dsp32;
 pub mod tbc;
 use dsp::Shape;
 use serde::Deserialize;
@@ -40,14 +42,8 @@ pub struct FieldMeta {
 fn valid_row(meta:&FieldMeta,r:usize)->bool{
     !meta.dropouts.field_line.iter().any(|&v|r>=v.saturating_sub(2)&&r<v.saturating_add(2))
 }
-#[cfg(test)]
-fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
-    let r=i/g.width;let x=i%g.width;let (top,bottom)=g.bounds();
-    if r<top||r>=bottom||x<g.x0||x>=g.x1||!valid_row(m,r){0.0}
-    else {((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)}
-}
 pub struct Corrector {geometry:Geometry,pal_extreme:bool}
-pub enum Prepared {Ntsc(Vec<u16>),PalDetail(Vec<u16>),Pal(pal::Prepared)}
+pub enum Prepared {Ntsc(Vec<u16>),PalDetail(Vec<u16>),Pal(pal32::Prepared)}
 impl Corrector {
     pub fn new(geometry:Geometry)->anyhow::Result<Self>{
         Self::with_pal_extreme(geometry,false)
@@ -74,7 +70,7 @@ impl Corrector {
                 let (out,times)=pal::correct_detail(y,c,meta,&self.geometry);
                 (Prepared::PalDetail(out),times)
             },
-            System::PAL=>(Prepared::Pal(pal::prepare(y,c,meta,&self.geometry)),[0.0;3])
+            System::PAL=>(Prepared::Pal(pal32::prepare(y,c,meta,&self.geometry)),[0.0;3])
         }))
     }
     /// Neighbors must be same-parity, nonduplicate fields at distances 2 or 4.
@@ -84,7 +80,7 @@ impl Corrector {
             Prepared::Ntsc(y)|Prepared::PalDetail(y)=>y.clone(),
             Prepared::Pal(p)=>{
                 let neighbors:Vec<_>=neighbors.iter().filter_map(|(p,d)|match p{Prepared::Pal(v) if *d==2||*d==4=>Some((v,*d)),_=>None}).collect();
-                pal::finish(p,&neighbors,&self.geometry)
+                pal32::finish(p,&neighbors,&self.geometry)
             }
         }
     }

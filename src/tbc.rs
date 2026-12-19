@@ -172,7 +172,7 @@ fn record_pal(timing:&mut IoTiming,p:&Prepared,finish_seconds:f64){
     }
 }
 // Read and prepare a bounded batch of PAL fields.
-fn prepare_pal_until(engine:&Corrector,rx:&mpsc::Receiver<RawBatch>,next:&mut usize,fields:&[FieldMeta],needed:usize,parallel:usize,stop:&AtomicBool)->Result<(Vec<(usize,Prepared)>,f64,f64)>{
+fn prepare_pal_until(engine:&Corrector,rx:&mpsc::Receiver<RawBatch>,next:&mut usize,fields:&[FieldMeta],needed:usize,parallel:usize,work:&mut [crate::pal32::Workspace],stop:&AtomicBool)->Result<(Vec<(usize,Prepared)>,f64,f64)>{
     let mut prepared=Vec::new();
     let mut read_seconds=0.0;
     let mut wait_seconds=0.0;
@@ -186,9 +186,11 @@ fn prepare_pal_until(engine:&Corrector,rx:&mpsc::Receiver<RawBatch>,next:&mut us
         *next+=count;
         read_seconds+=batch.read.as_secs_f64();
         let first=batch.start;
-        let results:Vec<Result<Prepared>>=batch.fields.into_par_iter().enumerate().map(|(k,(y,c))|{
+        let results:Vec<Result<Prepared>>=batch.fields.into_par_iter().zip(work.par_iter_mut()).enumerate().map(|(k,((y,c),scratch))|{
             cancelled(stop)?;
-            crate::dsp::field_worker(||engine.prepare(&y,&c,&fields[first+k]))
+            Ok(crate::dsp::field_worker(||crate::dsp::with_fft_gaussian(true,||
+                Prepared::Pal(crate::pal32::prepare_reusing(scratch,&y,&c,&fields[first+k],engine.geometry(),1.0,1.0))
+            )))
         }).collect();
         for (k,p) in results.into_iter().enumerate(){prepared.push((first+k,p?));}
     }
@@ -216,16 +218,21 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
         });
         let result=(||->Result<()>{
             let mut cache:BTreeMap<usize,Prepared>=BTreeMap::new();
-            let mut pairs:BTreeMap<(usize,usize),Vec<f64>>=BTreeMap::new();
+            let mut work:Vec<crate::pal32::Workspace>=(0..parallel).map(|_|Default::default()).collect();
+            let mut pairs:BTreeMap<(usize,usize),Vec<f32>>=BTreeMap::new();
             let mut i=0usize;
             let mut read_next=0usize;
             while i<end{
                 cancelled(stop)?;
-                cache.retain(|&k,_|k>=i.saturating_sub(4));
+                // Reuse only fields older than the four-field temporal window.
+                for scratch in &mut work {
+                    if !cache.first_key_value().is_some_and(|(&k,_)|k<i.saturating_sub(4)){break}
+                    if let Some((_,Prepared::Pal(p)))=cache.pop_first(){scratch.retired=Some(p);}
+                }
                 pairs.retain(|&(_,b),_|b>=i);
                 let next=i.saturating_add(parallel).min(end);
                 let needed=next.saturating_add(4).min(end);
-                let (ready,read_seconds,wait_seconds)=prepare_pal_until(engine,&rx,&mut read_next,fields,needed,parallel,stop)?;
+                let (ready,read_seconds,wait_seconds)=prepare_pal_until(engine,&rx,&mut read_next,fields,needed,parallel,&mut work,stop)?;
                 cache.extend(ready);
                 timing.read_seconds+=read_seconds;
                 timing.wait_seconds+=wait_seconds;
@@ -236,11 +243,11 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
                         if !pairs.contains_key(&key){missing.insert(key);}
                     }
                 }
-                let results:Vec<Result<((usize,usize),Vec<f64>,f64)>>=missing.into_iter().collect::<Vec<_>>().into_par_iter().map(|(a,b)|{
+                let results:Vec<Result<((usize,usize),Vec<f32>,f64)>>=missing.into_iter().collect::<Vec<_>>().into_par_iter().map(|(a,b)|{
                     cancelled(stop)?;
                     let (Prepared::Pal(p),Prepared::Pal(n))=(&cache[&a],&cache[&b]) else{unreachable!()};
                     let began=Instant::now();
-                    let w=crate::dsp::field_worker(||crate::pal::pair_similarity(p,n,b-a,engine.geometry()));
+                    let w=crate::dsp::field_worker(||crate::pal32::pair_similarity(p,n,b-a,engine.geometry()));
                     Ok(((a,b),w,began.elapsed().as_secs_f64()))
                 }).collect();
                 for result in results{
@@ -258,7 +265,7 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
                             let Prepared::Pal(p)=&cache[&n] else{unreachable!()};
                             (p,k.abs_diff(n),pairs[&(k.min(n),k.max(n))].as_slice())
                         }).collect();
-                        crate::pal::finish_cached(p,&cached,engine.geometry())
+                        crate::pal32::finish_cached(p,&cached,engine.geometry())
                     });
                     Ok((out,began.elapsed().as_secs_f64()))
                 }).collect();
@@ -281,7 +288,7 @@ fn pal_range(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],paralle
 fn process(engine:&Corrector,job:&Job,chroma:&Path,fields:&[FieldMeta],stop:&AtomicBool,timing:&mut IoTiming,consume:impl FnMut(usize,Vec<u16>)->Result<()>)->Result<()>{
     let parallel=effective_parallel_fields(engine.geometry().system);
     match engine.geometry().system{
-        System::PAL if engine.pal_extreme()=>pal_range(engine,job,chroma,fields,parallel,stop,timing,consume),
+        System::PAL if engine.pal_extreme()=>pal_range(engine,job,chroma,fields,parallel.min(6),stop,timing,consume),
         System::PAL|System::NTSC=>independent_phase(engine,job,chroma,fields,0,fields.len(),parallel,stop,timing,consume)
     }
 }

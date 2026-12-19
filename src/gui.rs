@@ -84,7 +84,7 @@ impl eframe::App for App{
                 });
                 ui.label(&self.profile);
                 ui.add_enabled(self.pal_input,egui::Checkbox::new(&mut self.pal_extreme,"PAL Extreme (stronger correction)"))
-                    .on_hover_text("Use the original strong PAL correction. Unchecked: detail-preserving PAL default. NTSC is unchanged.");
+                    .on_hover_text("Use V5 spatial and motion-aware temporal correction for severe PAL interference. Unchecked: detail-preserving PAL default. NTSC is unchanged.");
                 ui.horizontal(|ui|{ui.label("Output Y TBC");ui.text_edit_singleline(&mut self.output);
                     if ui.button("Save as…").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("TBC",&["tbc"]).save_file(){self.output=p.to_string_lossy().into_owned();}}
                 });

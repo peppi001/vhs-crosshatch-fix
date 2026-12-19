@@ -42,7 +42,7 @@ struct Cli{
     input:Option<PathBuf>,
     /// Optional output luma TBC path.
     #[arg(short,long)] output:Option<PathBuf>,
-    /// Use the stronger spatial and temporal PAL correction instead of the detail-preserving default.
+    /// Use V5 spatial and motion-aware temporal correction for severe PAL interference.
     #[arg(long)] pal_extreme:bool,
 }
 fn run()->Result<()> {
